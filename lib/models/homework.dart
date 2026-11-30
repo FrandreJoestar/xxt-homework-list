@@ -1,8 +1,8 @@
-/// 学习通作业数据模型与分类规则。
+/// 学习通作业 / 考试数据模型与分类规则。
 ///
-/// 分类口径（与需求一致）：
+/// 分类口径（作业与考试共用）：
 ///   - 未交：尚未提交，且未过截止时间
-///   - 已交：已提交，且未过截止时间（已截止的作业不再出现在这里）
+///   - 已交：已提交，且未过截止时间（已截止的项目不再出现在这里）
 ///   - 已截止：过了截止时间（不论是否提交）
 ///   - 全部：以上全部
 class Course {
@@ -21,6 +21,8 @@ class Course {
   });
 }
 
+enum HomeworkKind { homework, exam }
+
 class Homework {
   final String course;
   final String title;
@@ -28,6 +30,15 @@ class Homework {
   final String url;
   final DateTime? deadline;
   final String deadlineText;
+  final HomeworkKind kind;
+  final DateTime? startTime;
+  final String durationText;
+  final String score;
+  final String examMethod;
+  final String examStatus;
+  final String examId;
+  final String courseId;
+  final String classId;
 
   const Homework({
     required this.course,
@@ -36,7 +47,28 @@ class Homework {
     this.url = '',
     this.deadline,
     this.deadlineText = '',
+    this.kind = HomeworkKind.homework,
+    this.startTime,
+    this.durationText = '',
+    this.score = '',
+    this.examMethod = '',
+    this.examStatus = '',
+    this.examId = '',
+    this.courseId = '',
+    this.classId = '',
   });
+
+  bool get isExam => kind == HomeworkKind.exam;
+
+  String get kindLabel => isExam ? '考试' : '作业';
+
+  /// 卡片与详情里的课程行；作业保持原样，考试额外标注类型，
+  /// 课程名缺失时只显示“考试”，避免出现“学习通考试 · 考试”。
+  String get courseLabel {
+    final name = course.trim();
+    if (!isExam) return name.isEmpty ? '作业' : name;
+    return name.isEmpty ? '考试' : '$name · 考试';
+  }
 
   static const List<String> _doneMarks = [
     '已完成',
@@ -94,6 +126,49 @@ class Homework {
       url: url,
       deadline: value ?? deadline,
       deadlineText: text.isEmpty ? deadlineText : text,
+      kind: kind,
+      startTime: startTime,
+      durationText: durationText,
+      score: score,
+      examMethod: examMethod,
+      examStatus: examStatus,
+      examId: examId,
+      courseId: courseId,
+      classId: classId,
+    );
+  }
+
+  Homework copyWithCourse(String value) {
+    if (value.isEmpty || value == course) return this;
+    return Homework(
+      course: value,
+      title: title,
+      status: status,
+      url: url,
+      deadline: deadline,
+      deadlineText: deadlineText,
+      kind: kind,
+      startTime: startTime,
+      durationText: durationText,
+      score: score,
+      examMethod: examMethod,
+      examStatus: examStatus,
+      examId: examId,
+      courseId: courseId,
+      classId: classId,
+    );
+  }
+
+  HomeworkDetail toDetail() {
+    return HomeworkDetail(
+      title: title,
+      status: status,
+      startTime: startTime,
+      deadline: deadline,
+      score: score,
+      kind: kind,
+      durationText: durationText,
+      examMethod: examMethod,
     );
   }
 }
@@ -109,6 +184,9 @@ class HomeworkDetail {
   final DateTime? startTime;
   final DateTime? deadline;
   final String score;
+  final HomeworkKind kind;
+  final String durationText;
+  final String examMethod;
 
   const HomeworkDetail({
     required this.title,
@@ -118,6 +196,9 @@ class HomeworkDetail {
     this.startTime,
     this.deadline,
     this.score = '',
+    this.kind = HomeworkKind.homework,
+    this.durationText = '',
+    this.examMethod = '',
   });
 }
 
@@ -131,13 +212,13 @@ enum HomeworkFilter {
   const HomeworkFilter(this.label);
 }
 
-/// 按当前分类排序：未过期的按截止时间由近到远；过期的按截止时间由近到远
-/// 排在后面；“全部”里已截止的沉底。没有截止时间的排最后。
+/// 按当前分类排序：未过期的按排序时间（作业截止 / 考试结束或开考）由近到远；
+/// 过期的按时间由近到远排在后面；“全部”里已截止的沉底。没有时间的排最后。
 List<Homework> sortedByFilter(List<Homework> source, HomeworkFilter filter) {
   final list = source.where((h) => h.matches(filter)).toList();
   list.sort((a, b) {
-    final ad = a.deadline;
-    final bd = b.deadline;
+    final ad = a.sortTime;
+    final bd = b.sortTime;
     if (filter == HomeworkFilter.all && a.isExpired != b.isExpired) {
       return a.isExpired ? 1 : -1;
     }
@@ -157,10 +238,12 @@ class HomeworkFetchResult {
   final List<Homework> items;
   final List<String> failedCourses;
   final int totalCourses;
+  final bool examFetchFailed;
 
   const HomeworkFetchResult({
     required this.items,
     required this.failedCourses,
     required this.totalCourses,
+    this.examFetchFailed = false,
   });
 }

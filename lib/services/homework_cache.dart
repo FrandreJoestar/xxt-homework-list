@@ -8,11 +8,13 @@ class HomeworkCacheEntry {
   final List<Homework> items;
   final List<String> failedCourses;
   final DateTime savedAt;
+  final bool examFetchFailed;
 
   const HomeworkCacheEntry({
     required this.items,
     required this.failedCourses,
     required this.savedAt,
+    this.examFetchFailed = false,
   });
 
   /// 是否为当天缓存（当天再次打开应用可直接使用，不再请求网络）。
@@ -24,9 +26,10 @@ class HomeworkCacheEntry {
   }
 }
 
-/// 作业列表本地缓存：每天自动拉取一次，其余时间直接读取本机数据。
+/// 作业与考试列表本地缓存：每天自动拉取一次，其余时间直接读取本机数据。
 class HomeworkCache {
-  static const String _key = 'homework_cache_v1';
+  static const String _legacyKey = 'homework_cache_v1';
+  static const String _key = 'homework_cache_v2';
 
   Future<HomeworkCacheEntry?> read() async {
     try {
@@ -44,6 +47,7 @@ class HomeworkCache {
       for (final rawItem in (map['items'] as List? ?? const [])) {
         if (rawItem is! Map) continue;
         final deadlineMillis = rawItem['deadline'];
+        final startTimeMillis = rawItem['startTime'];
         items.add(
           Homework(
             course: '${rawItem['course'] ?? ''}',
@@ -54,6 +58,19 @@ class HomeworkCache {
                 ? DateTime.fromMillisecondsSinceEpoch(deadlineMillis.toInt())
                 : null,
             deadlineText: '${rawItem['deadlineText'] ?? ''}',
+            kind: rawItem['kind'] == HomeworkKind.exam.name
+                ? HomeworkKind.exam
+                : HomeworkKind.homework,
+            startTime: startTimeMillis is num
+                ? DateTime.fromMillisecondsSinceEpoch(startTimeMillis.toInt())
+                : null,
+            durationText: '${rawItem['durationText'] ?? ''}',
+            score: '${rawItem['score'] ?? ''}',
+            examMethod: '${rawItem['examMethod'] ?? ''}',
+            examStatus: '${rawItem['examStatus'] ?? ''}',
+            examId: '${rawItem['examId'] ?? ''}',
+            courseId: '${rawItem['courseId'] ?? ''}',
+            classId: '${rawItem['classId'] ?? ''}',
           ),
         );
       }
@@ -66,6 +83,7 @@ class HomeworkCache {
         items: items,
         failedCourses: failedCourses,
         savedAt: savedAt,
+        examFetchFailed: map['examFetchFailed'] == true,
       );
     } catch (_) {
       return null;
@@ -77,6 +95,7 @@ class HomeworkCache {
     final data = <String, Object?>{
       'savedAt': DateTime.now().toIso8601String(),
       'failedCourses': result.failedCourses,
+      'examFetchFailed': result.examFetchFailed,
       'items': [
         for (final homework in result.items)
           {
@@ -86,6 +105,15 @@ class HomeworkCache {
             'url': homework.url,
             'deadline': homework.deadline?.millisecondsSinceEpoch,
             'deadlineText': homework.deadlineText,
+            'kind': homework.kind.name,
+            'startTime': homework.startTime?.millisecondsSinceEpoch,
+            'durationText': homework.durationText,
+            'score': homework.score,
+            'examMethod': homework.examMethod,
+            'examStatus': homework.examStatus,
+            'examId': homework.examId,
+            'courseId': homework.courseId,
+            'classId': homework.classId,
           },
       ],
     };
@@ -95,5 +123,6 @@ class HomeworkCache {
   Future<void> clear() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_key);
+    await prefs.remove(_legacyKey);
   }
 }

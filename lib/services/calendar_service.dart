@@ -28,7 +28,8 @@ class CalendarService {
     }
   }
 
-  /// 为作业创建日程：事件发生在截止时间，[reminderMinutes] 为提前提醒分钟数。
+  /// 为作业或考试创建日程：作业落在截止时间，考试优先落在开考时间；
+  /// [reminderMinutes] 为提前提醒分钟数。
   static Future<CalendarAddResult> addHomeworkEvents(
     List<Homework> items, {
     int reminderMinutes = 120,
@@ -36,18 +37,42 @@ class CalendarService {
     final minutes = reminderMinutes > 0 ? reminderMinutes : 120;
     final events = <Map<String, Object>>[];
     for (final hw in items) {
-      final deadline = hw.deadline;
-      if (deadline == null) continue;
+      // 作业用截止时间；考试优先用开考时间，只有结束时间时退回结束时间。
+      final start = hw.reminderTime;
+      if (start == null) continue;
+      // 已经开考的考试不再创建过去的提醒；作业仍由调用方按截止时间过滤。
+      if (hw.isExam && !start.isAfter(DateTime.now())) continue;
+      final DateTime end;
+      if (hw.isExam) {
+        final deadline = hw.deadline;
+        end = deadline != null && deadline.isAfter(start)
+            ? deadline
+            : start.add(const Duration(minutes: 15));
+      } else {
+        end = start.add(const Duration(minutes: 15));
+      }
+      final String description;
+      final courseName = hw.course.trim().isEmpty ? '未关联课程' : hw.course;
+      if (hw.isExam) {
+        final deadline = hw.deadline;
+        final range = deadline == null || !deadline.isAfter(start)
+            ? _format(start)
+            : '${_format(start)} 至 ${_format(deadline)}';
+        description =
+            '课程：$courseName\n'
+            '考试时间：$range\n'
+            '提醒：开考前 ${formatReminderLead(minutes)}';
+      } else {
+        description =
+            '课程：$courseName\n'
+            '截止时间：${_format(start)}\n'
+            '提醒：截止前 ${formatReminderLead(minutes)}';
+      }
       events.add({
-        'title': '【作业截止】${hw.title}',
-        'description':
-            '课程：${hw.course}\n'
-            '截止时间：${_format(deadline)}\n'
-            '提醒：截止前 ${formatReminderLead(minutes)}',
-        'startMillis': deadline.millisecondsSinceEpoch,
-        'endMillis': deadline
-            .add(const Duration(minutes: 15))
-            .millisecondsSinceEpoch,
+        'title': hw.isExam ? '【考试】${hw.title}' : '【作业截止】${hw.title}',
+        'description': description,
+        'startMillis': start.millisecondsSinceEpoch,
+        'endMillis': end.millisecondsSinceEpoch,
         'remindMinutes': minutes,
       });
     }
