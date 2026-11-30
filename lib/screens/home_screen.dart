@@ -39,6 +39,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   List<Homework> _items = [];
   List<String> _failedCourses = [];
+  bool _examFetchFailed = false;
   bool _loading = true;
   bool _refreshing = false;
   bool _importing = false;
@@ -102,6 +103,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       setState(() {
         _items = cached.items;
         _failedCourses = cached.failedCourses;
+        _examFetchFailed = cached.examFetchFailed;
         _loading = false;
       });
       if (cached.isFromToday) return;
@@ -237,6 +239,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       setState(() {
         _items = result.items;
         _failedCourses = result.failedCourses;
+        _examFetchFailed = result.examFetchFailed;
         _loading = false;
         _refreshing = false;
         _progress = null;
@@ -475,7 +478,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     if (_autoScrollTicker.isActive) _autoScrollTicker.stop();
   }
 
-  // ------------------------------------------------------------ 作业详情
+  // ------------------------------------------------------------ 作业 / 考试详情
 
   Future<void> _openDetail(Homework homework) async {
     final theme = MiuixTheme.of(context);
@@ -483,14 +486,16 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     final detail = await showGeneralDialog<HomeworkDetail>(
       context: context,
       barrierDismissible: true,
-      barrierLabel: '关闭作业详情',
+      barrierLabel: homework.isExam ? '关闭考试详情' : '关闭作业详情',
       // 遮罩由 CardMorphTransition 自己绘制，随动画一起淡入淡出。
       barrierColor: Colors.transparent,
       transitionDuration: const Duration(milliseconds: 240),
       pageBuilder: (context, animation, secondaryAnimation) =>
           _HomeworkDetailDialog(
             homework: homework,
-            load: () => _client.fetchHomeworkDetail(homework),
+            load: () async => homework.isExam
+                ? homework.toDetail()
+                : await _client.fetchHomeworkDetail(homework),
           ),
       transitionBuilder: (context, animation, secondaryAnimation, child) =>
           CardMorphTransition(
@@ -509,9 +514,15 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     );
     if (detail == null || !mounted) return;
 
+    if (homework.isExam) {
+      // 考试可能只有开考时间、没有结束时间，不能再用 deadline 作为导入门槛。
+      if (homework.reminderTime == null) return;
+      await _addSingleToCalendar(homework);
+      return;
+    }
     final deadline = detail.deadline ?? homework.deadline;
     if (deadline == null) return;
-    await _addSingleToCalendar(homework, deadline);
+    await _addSingleToCalendar(homework.copyWithDeadline(deadline));
   }
 
   /// 卡片在屏幕上的位置，作为详情弹窗展开动画的起点。
@@ -522,10 +533,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     return renderObject.localToGlobal(Offset.zero) & renderObject.size;
   }
 
-  Future<void> _addSingleToCalendar(
-    Homework homework,
-    DateTime deadline,
-  ) async {
+  Future<void> _addSingleToCalendar(Homework homework) async {
     if (_importing) return;
     final lead = await showReminderPicker(context, initial: _reminderLead);
     if (lead == null || !mounted) return;
@@ -541,13 +549,16 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     setState(() => _importing = true);
     try {
       final result = await CalendarService.addHomeworkEvents([
-        homework.copyWithDeadline(deadline),
+        homework,
       ], reminderMinutes: lead.inMinutes);
       final parts = <String>['已添加 ${result.added} 个日程'];
       if (result.skipped > 0) parts.add('${result.skipped} 个已存在');
       if (result.failed > 0) parts.add('${result.failed} 个写入失败');
+      final before = homework.isExam && homework.startTime != null
+          ? '开考前'
+          : '截止前';
       _showMessage(
-        '${parts.join('，')}；将在截止前 ${formatReminderLead(lead.inMinutes)}提醒',
+        '${parts.join('，')}；将在$before ${formatReminderLead(lead.inMinutes)}提醒',
       );
     } catch (e) {
       _showMessage('导入失败：$e');
@@ -562,10 +573,10 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     if (_importing) return;
     final now = DateTime.now();
     final importable = _selectedItems
-        .where((h) => h.deadline != null && h.deadline!.isAfter(now))
+        .where((h) => h.reminderTime?.isAfter(now) ?? false)
         .toList();
     if (importable.isEmpty) {
-      _showMessage('所选作业没有可导入的未来截止时间');
+      _showMessage('所选作业或考试没有可导入的未来提醒时间');
       return;
     }
 
@@ -589,8 +600,17 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       final parts = <String>['已添加 ${result.added} 个日程'];
       if (result.skipped > 0) parts.add('${result.skipped} 个已存在');
       if (result.failed > 0) parts.add('${result.failed} 个写入失败');
+      final allHomework = importable.every((item) => !item.isExam);
+      final allExamStart = importable.every(
+        (item) => item.isExam && item.startTime != null,
+      );
+      final before = allHomework
+          ? '截止前'
+          : allExamStart
+          ? '开考前'
+          : '对应时间前';
       _showMessage(
-        '${parts.join('，')}；将在截止前 ${formatReminderLead(lead.inMinutes)}提醒',
+        '${parts.join('，')}；将在$before ${formatReminderLead(lead.inMinutes)}提醒',
       );
       if (mounted) _exitSelection();
     } catch (e) {
@@ -807,7 +827,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           backgroundColor: circleColor,
           entry: MiuixDropdownEntry(
             items: [
-              MiuixDropdownItem(text: '刷新作业', onClick: _load),
+              MiuixDropdownItem(text: '刷新列表', onClick: _load),
               MiuixDropdownItem(text: '退出登录', onClick: widget.onLoggedOut),
             ],
           ),
@@ -865,13 +885,13 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             const MiuixCircularProgressIndicator(size: 26, strokeWidth: 2.4),
             const SizedBox(height: 16),
             MiuixText(
-              _progress ?? '正在登录学习通…',
+              _progress ?? '正在读取作业与考试…',
               style: theme.textStyles.footnote1,
               color: theme.colors.onSurfaceVariantSummary,
             ),
             const SizedBox(height: 6),
             MiuixText(
-              '首次加载需要逐门课程读取作业，请稍候',
+              '首次加载会读取全部课程的作业与考试',
               style: theme.textStyles.footnote2,
               color: theme.colors.onSurfaceVariantSummary,
             ),
@@ -933,7 +953,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             24 + MediaQuery.paddingOf(context).bottom + 78,
           ),
           children: [
-            if (_failedCourses.isNotEmpty) _buildFailedBanner(theme),
+            if (_failedCourses.isNotEmpty || _examFetchFailed)
+              _buildFailedBanner(theme),
             if (items.isNotEmpty) _buildUsageHint(theme),
             if (items.isEmpty)
               _buildEmpty(filter, theme)
@@ -1018,7 +1039,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               const SizedBox(width: 6),
               Expanded(
                 child: MiuixText(
-                  '点击卡片查看作业详情，长按卡片可多选并导入日历',
+                  '点击卡片查看作业或考试详情，长按可多选并导入日历',
                   style: theme.textStyles.footnote2.copyWith(height: 1.4),
                   color: theme.colors.onSurfaceVariantSummary,
                 ),
@@ -1035,6 +1056,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     final more = _failedCourses.length > 3
         ? ' 等 ${_failedCourses.length} 门'
         : '';
+    final messages = <String>[
+      if (_examFetchFailed) '考试列表未读取到，请稍后刷新；已显示的考试可能不完整',
+      if (_failedCourses.isNotEmpty)
+        '部分课程的作业未读取到（多为接口临时限流，刷新可重试）：$names$more',
+    ];
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: MiuixSurface(
@@ -1054,7 +1080,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               const SizedBox(width: 6),
               Expanded(
                 child: MiuixText(
-                  '部分课程的作业未读取到（可能未开放作业功能）：$names$more',
+                  messages.join('\n'),
                   style: theme.textStyles.footnote2.copyWith(height: 1.45),
                   color: theme.colors.onErrorContainer,
                 ),
@@ -1068,10 +1094,10 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   Widget _buildEmpty(HomeworkFilter filter, MiuixThemeData theme) {
     final (String title, String hint) = switch (filter) {
-      HomeworkFilter.all => ('还没有作业', '下拉可刷新'),
-      HomeworkFilter.pending => ('没有待交作业', '当前作业都已完成或已截止'),
-      HomeworkFilter.submitted => ('暂无已交作业', '已截止的作业不会出现在这里'),
-      HomeworkFilter.expired => ('暂无已截止作业', '截止时间一过就会归档到这里'),
+      HomeworkFilter.all => ('还没有作业或考试', '下拉可刷新'),
+      HomeworkFilter.pending => ('没有待交任务', '当前作业和考试都已完成或已截止'),
+      HomeworkFilter.submitted => ('暂无已交任务', '已截止的作业和考试不会出现在这里'),
+      HomeworkFilter.expired => ('暂无已截止任务', '截止时间一过就会归档到这里'),
     };
     return SizedBox(
       height: 340,
@@ -1115,14 +1141,14 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     final now = DateTime.now();
     final selected = _selectedItems;
     final importable = selected
-        .where((h) => h.deadline != null && h.deadline!.isAfter(now))
+        .where((h) => h.reminderTime?.isAfter(now) ?? false)
         .length;
 
     final hint = selected.isEmpty
-        ? '点击作业卡片进行选择'
+        ? '点击作业或考试卡片进行选择'
         : importable == selected.length
         ? '已选 ${selected.length} 项 · 导入时可设置提前提醒时间'
-        : '已选 ${selected.length} 项，其中 $importable 项可导入（其余无可用的未来截止时间）';
+        : '已选 ${selected.length} 项，其中 $importable 项可导入（其余无可用的未来提醒时间）';
 
     return MiuixSurface(
       color: theme.colors.surface,
@@ -1290,16 +1316,18 @@ class _HomeworkCard extends StatelessWidget {
             Row(
               children: [
                 MiuixIcon(
-                  icon: Icons.menu_book_outlined,
+                  icon: homework.isExam
+                      ? Icons.quiz_outlined
+                      : Icons.menu_book_outlined,
                   size: 14,
-                  tint: theme.colors.onSurfaceVariantSummary,
+                  tint: homework.isExam
+                      ? theme.colors.primary
+                      : theme.colors.onSurfaceVariantSummary,
                 ),
                 const SizedBox(width: 5),
                 Expanded(
                   child: MiuixText(
-                    homework.course,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    homework.courseLabel,
                     style: theme.textStyles.footnote2,
                     color: theme.colors.onSurfaceVariantSummary,
                   ),
@@ -1317,20 +1345,22 @@ class _HomeworkCard extends StatelessWidget {
                       : theme.colors.onSurface,
                 ),
                 const SizedBox(width: 5),
-                MiuixText(
-                  homework.deadline == null
-                      ? '截止时间未知'
-                      : _formatDeadline(homework.deadline!, now),
-                  style: theme.textStyles.footnote2.copyWith(
-                    fontWeight: FontWeight.w500,
-                    fontFeatures: const [FontFeature.tabularFigures()],
+                Expanded(
+                  child: MiuixText(
+                    _cardTimeText(now),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textStyles.footnote2.copyWith(
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                    color: expired
+                        ? theme.colors.onSurfaceVariantSummary
+                        : theme.colors.onSurface,
                   ),
-                  color: expired
-                      ? theme.colors.onSurfaceVariantSummary
-                      : theme.colors.onSurface,
                 ),
-                const Spacer(),
-                if (remaining != null)
+                if (remaining != null) ...[
+                  const SizedBox(width: 8),
                   MiuixText(
                     remaining,
                     style: theme.textStyles.footnote2.copyWith(
@@ -1339,12 +1369,36 @@ class _HomeworkCard extends StatelessWidget {
                     ),
                     color: remainingColor,
                   ),
+                ],
               ],
             ),
           ],
         ),
       ),
     );
+  }
+
+  String _cardTimeText(DateTime now) {
+    final deadline = homework.deadline;
+    if (deadline == null) {
+      if (homework.deadlineText.isNotEmpty) return homework.deadlineText;
+      return homework.isExam ? '考试时间未知' : '截止时间未知';
+    }
+    final start = homework.isExam ? homework.startTime : null;
+    if (start == null || !deadline.isAfter(start)) {
+      return _formatDeadline(start ?? deadline, now);
+    }
+    final sameDay =
+        start.year == deadline.year &&
+        start.month == deadline.month &&
+        start.day == deadline.day;
+    String two(int n) => n.toString().padLeft(2, '0');
+    if (sameDay) {
+      return '${_formatDeadline(start, now)}–'
+          '${two(deadline.hour)}:${two(deadline.minute)}';
+    }
+    return '${_formatDeadline(start, now)} – '
+        '${_formatDeadline(deadline, now)}';
   }
 
   String _formatDeadline(DateTime deadline, DateTime now) {
@@ -1354,30 +1408,48 @@ class _HomeworkCard extends StatelessWidget {
         '${two(deadline.hour)}:${two(deadline.minute)}';
   }
 
+  /// 倒计时目标：考试开考前倒计时到开考，开考后倒计时到结束。
+  DateTime? _countdownTarget(DateTime now) {
+    final start = homework.isExam ? homework.startTime : null;
+    if (start != null && start.isAfter(now)) return start;
+    return homework.deadline;
+  }
+
   String? _remainingText(DateTime now) {
-    final deadline = homework.deadline;
-    if (deadline == null) return null;
-    if (homework.isExpired) return '已截止';
-    final diff = deadline.difference(now);
+    if (homework.isExpired) {
+      if (!homework.isExam && homework.deadline == null) return null;
+      return homework.isExam ? '已结束' : '已截止';
+    }
+    final target = _countdownTarget(now);
+    if (target == null) {
+      final start = homework.isExam ? homework.startTime : null;
+      if (start != null && !start.isAfter(now)) return '已开考';
+      return null;
+    }
+    final diff = target.difference(now);
     if (diff.inDays >= 1) return '剩 ${diff.inDays} 天';
     if (diff.inHours >= 1) return '剩 ${diff.inHours} 小时';
     if (diff.inMinutes >= 1) return '剩 ${diff.inMinutes} 分钟';
-    return '不足 1 分钟';
+    return homework.isExam ? '已开考' : '不足 1 分钟';
   }
 
   Color _remainingColor(DateTime now, MiuixThemeData theme) {
-    final deadline = homework.deadline;
-    if (deadline == null || homework.isExpired) {
+    if (homework.isExpired) {
       return theme.colors.onSurfaceVariantSummary;
     }
-    final diff = deadline.difference(now);
+    final target = _countdownTarget(now);
+    if (target == null) {
+      return theme.colors.onSurfaceVariantSummary;
+    }
+    final diff = target.difference(now);
     if (diff.inHours < 24) return theme.colors.error;
     if (diff.inDays < 3) return const Color(0xFFB26A00);
     return theme.colors.onSurfaceVariantSummary;
   }
 }
 
-/// 点击作业卡片后弹出的详情卡片：展示题量 / 满分 / 作答时间 / 得分，
+/// 点击卡片后弹出的详情面板：作业展示题量 / 满分 / 作答时间 / 得分，
+/// 考试展示考试时间 / 时长 / 方式 / 成绩；
 /// 底部提供“添加到日历”与“取消”。关闭时返回 [HomeworkDetail]（取消为 null）。
 class _HomeworkDetailDialog extends StatefulWidget {
   const _HomeworkDetailDialog({required this.homework, required this.load});
@@ -1420,13 +1492,7 @@ class _HomeworkDetailDialogState extends State<_HomeworkDetailDialog> {
   }
 
   void _confirm() {
-    final detail =
-        _detail ??
-        HomeworkDetail(
-          title: widget.homework.title,
-          status: widget.homework.status,
-          deadline: widget.homework.deadline,
-        );
+    final detail = _detail ?? widget.homework.toDetail();
     Navigator.of(context).pop(detail);
   }
 
@@ -1436,7 +1502,17 @@ class _HomeworkDetailDialogState extends State<_HomeworkDetailDialog> {
     final homework = widget.homework;
     final detail = _detail;
     final deadline = _deadline;
-    final canAdd = deadline != null && deadline.isAfter(DateTime.now());
+    final reminderTime = homework.isExam
+        ? _detail?.startTime ?? homework.startTime ?? deadline
+        : deadline;
+    final canAdd = reminderTime != null && reminderTime.isAfter(DateTime.now());
+    final examTimeText =
+        (_detail?.startTime ?? homework.startTime) != null &&
+            deadline != null
+        ? _timeRange(deadline)
+        : homework.deadlineText.isNotEmpty
+        ? homework.deadlineText
+        : _timeRange(deadline);
 
     // 只返回面板本身，尺寸与居中由 _CardMorphTransition 负责。
     return Material(
@@ -1450,7 +1526,7 @@ class _HomeworkDetailDialogState extends State<_HomeworkDetailDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             MiuixText(
-              '作业详情',
+              homework.isExam ? '考试详情' : '作业详情',
               style: theme.textStyles.footnote2.copyWith(
                 fontWeight: FontWeight.w600,
                 letterSpacing: 0.6,
@@ -1469,16 +1545,18 @@ class _HomeworkDetailDialogState extends State<_HomeworkDetailDialog> {
             Row(
               children: [
                 MiuixIcon(
-                  icon: Icons.menu_book_outlined,
+                  icon: homework.isExam
+                      ? Icons.quiz_outlined
+                      : Icons.menu_book_outlined,
                   size: 14,
-                  tint: theme.colors.onSurfaceVariantSummary,
+                  tint: homework.isExam
+                      ? theme.colors.primary
+                      : theme.colors.onSurfaceVariantSummary,
                 ),
                 const SizedBox(width: 5),
                 Expanded(
                   child: MiuixText(
-                    homework.course,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    homework.courseLabel,
                     style: theme.textStyles.footnote1,
                     color: theme.colors.onSurfaceVariantSummary,
                   ),
@@ -1501,7 +1579,7 @@ class _HomeworkDetailDialogState extends State<_HomeworkDetailDialog> {
                     ),
                     const SizedBox(width: 10),
                     MiuixText(
-                      '正在读取作业详情…',
+                      homework.isExam ? '正在整理考试详情…' : '正在读取作业详情…',
                       style: theme.textStyles.footnote1,
                       color: theme.colors.onSurfaceVariantSummary,
                     ),
@@ -1510,31 +1588,58 @@ class _HomeworkDetailDialogState extends State<_HomeworkDetailDialog> {
               )
             else ...[
               if (_error != null) _buildError(theme),
-              _infoRow(
-                theme,
-                '题量',
-                detail?.questionCount == null
-                    ? '—'
-                    : '${detail!.questionCount}',
-              ),
-              _infoRow(
-                theme,
-                '满分',
-                detail?.fullScore == null ? '—' : '${detail!.fullScore}',
-              ),
-              _infoRow(theme, '作答时间', _timeRange(deadline)),
-              _infoRow(
-                theme,
-                '得分',
-                (detail?.score ?? '').isEmpty ? '—' : '${detail!.score} 分',
-              ),
+              if (homework.isExam) ...[
+                _infoRow(theme, '考试时间', examTimeText),
+                _infoRow(
+                  theme,
+                  '考试时长',
+                  (detail?.durationText ?? '').isEmpty
+                      ? '—'
+                      : detail!.durationText,
+                ),
+                _infoRow(
+                  theme,
+                  '考试方式',
+                  (detail?.examMethod ?? '').isEmpty
+                      ? '—'
+                      : detail!.examMethod,
+                ),
+                _infoRow(
+                  theme,
+                  '成绩',
+                  (detail?.score ?? '').isEmpty ? '—' : detail!.score,
+                ),
+              ] else ...[
+                _infoRow(
+                  theme,
+                  '题量',
+                  detail?.questionCount == null
+                      ? '—'
+                      : '${detail!.questionCount}',
+                ),
+                _infoRow(
+                  theme,
+                  '满分',
+                  detail?.fullScore == null ? '—' : '${detail!.fullScore}',
+                ),
+                _infoRow(theme, '作答时间', _timeRange(deadline)),
+                _infoRow(
+                  theme,
+                  '得分',
+                  (detail?.score ?? '').isEmpty ? '—' : '${detail!.score} 分',
+                ),
+              ],
             ],
             const SizedBox(height: 6),
             if (!_loading && !canAdd)
               Padding(
                 padding: const EdgeInsets.only(bottom: 10),
                 child: MiuixText(
-                  deadline == null ? '该作业没有可用的截止时间，无法添加到日历' : '作业已截止，无法添加到日历',
+                  reminderTime == null
+                      ? '该${homework.kindLabel}没有可用的时间，无法添加到日历'
+                      : homework.isExam
+                      ? '考试已开始或已结束，无法再创建提醒'
+                      : '作业已截止，无法添加到日历',
                   style: theme.textStyles.footnote2,
                   color: theme.colors.onSurfaceVariantSummary,
                 ),
@@ -1672,7 +1777,8 @@ class _HomeworkDetailDialogState extends State<_HomeworkDetailDialog> {
     final startText = start == null ? '?' : _formatTime(start);
     final endText = deadline == null ? '?' : _formatTime(deadline);
     final expired = deadline != null && deadline.isBefore(DateTime.now());
-    return '$startText 至 $endText${expired ? '（已截止）' : ''}';
+    final closed = widget.homework.isExam ? '（已结束）' : '（已截止）';
+    return '$startText 至 $endText${expired ? closed : ''}';
   }
 
   String _formatTime(DateTime time) {

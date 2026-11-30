@@ -127,7 +127,7 @@ void main() {
     await tester.tap(find.text('打开选择器'));
     await tester.pumpAndSettle();
     expect(find.text('提前提醒'), findsOneWidget);
-    expect(find.text('将在截止前 2 小时提醒'), findsOneWidget);
+    expect(find.text('将在截止或开考前 2 小时提醒'), findsOneWidget);
 
     await tester.tap(find.text('确定导入'));
     await tester.pumpAndSettle();
