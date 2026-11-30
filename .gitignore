@@ -1,3 +1,10 @@
+# 本地构建产物目录（APK 等）
+/dist/
+/build/
+
+# 本地会话记录与临时笔记
+.workbuddy/
+
 # Miscellaneous
 *.class
 *.log
