@@ -77,6 +77,10 @@ class Homework {
     '已批阅',
     '已批改',
     '已交',
+    '已交卷',
+    '已作答',
+    '已互评',
+    '待互评',
   ];
 
   /// 是否已提交/已交（学习通的“待批阅/已批阅”都代表交过了）。
@@ -85,23 +89,47 @@ class Homework {
     return _doneMarks.any(s.contains);
   }
 
-  /// 是否已过截止时间。状态里写明“已截止/已过期”时也算。
+  /// 是否已过截止时间。考试页面的“已结束”也按已截止归档；
+  /// 手机版作业列表的剩余时间（存在 deadlineText）写“已截止”同样算。
   bool get isExpired {
-    if (status.contains('已截止') || status.contains('已过期')) return true;
+    final states = '$status $examStatus $deadlineText';
+    if (states.contains('已截止') ||
+        states.contains('已过期') ||
+        states.contains('已结束')) {
+      return true;
+    }
     final d = deadline;
     return d != null && d.isBefore(DateTime.now());
   }
 
   bool get isPending => !isSubmitted && !isExpired;
 
-  /// 列表内唯一标识（刷新前后同一份作业保持一致）。
-  String get id => url.isNotEmpty
-      ? url
-      : '$course|$title|$status|${deadline?.millisecondsSinceEpoch ?? ''}';
+  /// 日历提醒对应的时间：作业用截止时间，考试优先用开考时间。
+  DateTime? get reminderTime => isExam ? startTime ?? deadline : deadline;
+
+  /// 列表排序时间：考试优先用结束时间，缺少结束时间时退回开考时间。
+  DateTime? get sortTime => isExam ? deadline ?? startTime : deadline;
+
+  /// 列表内唯一标识（刷新前后同一份作业或考试保持一致）。
+  String get id {
+    if (isExam) {
+      if (examId.isNotEmpty) return 'exam|$courseId|$classId|$examId';
+      // 没有考试 ID 时不要用链接兜底：同一列表页的链接可能被多行复用。
+      return 'exam|$courseId|$classId|$title|'
+          '${startTime?.millisecondsSinceEpoch ?? ''}|'
+          '${deadline?.millisecondsSinceEpoch ?? ''}';
+    }
+    return url.isNotEmpty
+        ? url
+        : '$course|$title|$status|${deadline?.millisecondsSinceEpoch ?? ''}';
+  }
 
   String get displayStatus {
     final s = status.trim();
-    if (s.isEmpty) return isExpired ? '已截止' : '未提交';
+    if (s.isEmpty) {
+      if (isExpired) return isExam ? '已结束' : '已截止';
+      return '未提交';
+    }
     return s;
   }
 
