@@ -137,14 +137,14 @@ jobs:
           set -euo pipefail
           VERSION="${{ steps.version.outputs.version }}"
           NOTES="$RUNNER_TEMP/release_notes.md"
-          # 更新日志以 README 的「更新日志」章节为准，截取当前版本段落作为 Release 正文
+          # 更新日志以 CHANGELOG.md 为准，截取当前版本段落作为 Release 正文
           awk -v ver="$VERSION" '
-            $0 ~ "^### v" ver "$" { inside = 1; next }
-            inside && /^### v/ { exit }
+            $0 ~ "^## v" ver "$" { inside = 1; next }
+            inside && /^## v/ { exit }
             inside { print }
-          ' README.md > "$NOTES"
+          ' CHANGELOG.md > "$NOTES"
           if [ ! -s "$NOTES" ]; then
-            echo "README 中没有 v$VERSION 的更新日志，使用占位说明。"
+            echo "CHANGELOG.md 中没有 v$VERSION 的更新日志，使用占位说明。"
             echo "本次发布未记录更新日志。" > "$NOTES"
           fi
           PREV="$(git tag --list 'v*' --sort=-v:refname | grep -vx "v$VERSION" | head -n1 || true)"
