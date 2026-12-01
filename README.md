@@ -20,7 +20,7 @@
 
 界面基于 [`flutter_miuix`](https://github.com/ChuxinNeko/flutter_miuix) 重写为 HyperOS 风格：左侧标题的渐变透明顶栏、右侧圆形悬浮按钮、底部悬浮分类 dock、列表滚动时顶栏与 dock 一起隐藏、点开作业时卡片本体变形为详情面板。
 
-当前版本：**v1.3.4**
+当前版本：**v1.3.5**
 
 ## 功能特性
 
@@ -208,8 +208,8 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 
 ```json
 {
-  "version": "1.3.4",
-  "build": 9,
+  "version": "1.3.5",
+  "build": 10,
   "apkUrl": "https://github.com/FrandreJoestar/xxt-homework-list/releases/latest/download/xxt-homework-list.apk",
   "apkUrls": {
     "arm64-v8a": "https://github.com/FrandreJoestar/xxt-homework-list/releases/latest/download/xxt-homework-list-arm64-v8a.apk",
@@ -265,6 +265,12 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 当前版本面向 Android，日历写入能力基于 Android `CalendarContract` 实现。
 
 ## 更新日志
+
+### v1.3.5
+
+- Cookie 改为按域名分桶保存：学习通各子域下发的同名会话 Cookie（JSESSIONID、route 等）不再互相覆盖，修复刷新后打开作业详情拿不到题量 / 满分 / 得分的问题
+- 登录改为单飞：并发请求同时发现会话失效时共用一次登录，避免多次登录互相顶掉会话
+- 详情页没有返回作业信息时会自动重新登录并重试一次，仍失败则在弹窗内显示 HTTP 状态、最终地址与页面摘要，便于定位
 
 ### v1.3.4
 

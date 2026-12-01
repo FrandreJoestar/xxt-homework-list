@@ -20,21 +20,41 @@ class SessionStore {
     await prefs.setString(_passwordKey, password);
   }
 
-  Future<Map<String, String>> readCookies() async {
+  /// 读取按域名分桶的 Cookie（域名 -> 名字 -> 值）。
+  ///
+  /// 旧版本保存的是扁平的 名字 -> 值，这里统一放进无域名的共享桶，
+  /// 下次登录后会被新格式覆盖。
+  Future<Map<String, Map<String, String>>> readCookies() async {
     final raw = (await _prefs).getString(_cookiesKey);
     if (raw == null || raw.isEmpty) return {};
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
-        return decoded.map((k, v) => MapEntry(k.toString(), v.toString()));
+        final result = <String, Map<String, String>>{};
+        decoded.forEach((key, value) {
+          final name = key.toString();
+          if (value is Map) {
+            result[name] = value.map(
+              (k, v) => MapEntry(k.toString(), v.toString()),
+            );
+          } else {
+            (result[''] ??= {})[name] = value.toString();
+          }
+        });
+        return result;
       }
     } catch (_) {}
     return {};
   }
 
-  Future<void> saveCookies(Map<String, String> cookies) async {
+  Future<void> saveCookies(Map<String, Map<String, String>> cookies) async {
     final prefs = await _prefs;
-    await prefs.setString(_cookiesKey, jsonEncode(cookies));
+    final data = <String, Map<String, String>>{
+      for (final entry in cookies.entries)
+        if (entry.key.isNotEmpty && entry.value.isNotEmpty)
+          entry.key: entry.value,
+    };
+    await prefs.setString(_cookiesKey, jsonEncode(data));
   }
 
   Future<bool> hasCredentials() async {

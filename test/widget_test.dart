@@ -1,8 +1,11 @@
+import 'dart:convert';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xuexitong_homework/models/homework.dart';
 import 'package:xuexitong_homework/services/homework_cache.dart';
+import 'package:xuexitong_homework/services/session_store.dart';
 import 'package:xuexitong_homework/utils/reminder_text.dart';
 import 'package:xuexitong_homework/widgets/reminder_picker.dart';
 
@@ -87,6 +90,28 @@ void main() {
 
     await cache.clear();
     expect(await cache.read(), isNull);
+  });
+
+  test('Cookie 按域名分桶保存，并兼容旧的扁平格式', () async {
+    SharedPreferences.setMockInitialValues({
+      'chaoxing_cookies': jsonEncode({'JSESSIONID': 'legacy'}),
+    });
+    final store = SessionStore();
+    final legacy = await store.readCookies();
+    // 旧格式没有域名信息，放进共享桶，所有子域都会带上。
+    expect(legacy['']?['JSESSIONID'], 'legacy');
+
+    await store.saveCookies({
+      'mooc1.chaoxing.com': {'JSESSIONID': 'a'},
+      'mooc2-ans.chaoxing.com': {'JSESSIONID': 'b'},
+      '': {'JSESSIONID': 'shared'},
+    });
+    final saved = await store.readCookies();
+    // 同名 Cookie 在不同子域各存一份，刷新时不会互相覆盖。
+    expect(saved['mooc1.chaoxing.com']?['JSESSIONID'], 'a');
+    expect(saved['mooc2-ans.chaoxing.com']?['JSESSIONID'], 'b');
+    // 无域名的共享桶不落盘，避免把上一版残留的会话带回所有子域。
+    expect(saved.containsKey(''), isFalse);
   });
 
   test('昨天的缓存不会被判定为当天数据', () {

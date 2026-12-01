@@ -40,13 +40,20 @@ class ChaoxingClient {
   final SessionStore _store;
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 20);
-  final Map<String, String> _cookies = {};
+
+  /// 按域名分桶保存 Cookie（域名 -> 名字 -> 值）。
+  ///
+  /// 学习通各子域都会下发同名的会话 Cookie（JSESSIONID、route 等）。若只用一个
+  /// 扁平 map，刷新时并发请求会让不同子域互相覆盖，随后打开的详情页就会拿到
+  /// 不属于该子域的会话，返回没有作业字段的空页面。
+  final Map<String, Map<String, String>> _cookies = {};
 
   String? _phone;
   String? _password;
   bool _verified = false;
   bool _sessionLoaded = false;
   Future<void>? _ensuring;
+  Future<void>? _loginInFlight;
 
   static const String _ua =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -161,7 +168,19 @@ class ChaoxingClient {
     if (phone == null || password == null || phone.isEmpty) {
       throw const ChaoxingException('尚未登录学习通账号', needLogin: true);
     }
-    await login(phone, password);
+    await _loginOnce(phone, password);
+  }
+
+  /// 同一时刻只允许一次登录：并发请求同时发现会话失效时共用同一个登录结果，
+  /// 避免多次登录互相顶掉会话。
+  Future<void> _loginOnce(String phone, String password) {
+    final pending = _loginInFlight;
+    if (pending != null) return pending;
+    final future = login(phone, password);
+    _loginInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_loginInFlight, future)) _loginInFlight = null;
+    });
   }
 
   bool _isLoginPage(_HttpResult r) {
@@ -246,11 +265,46 @@ class ChaoxingClient {
     if (homework.url.isEmpty) {
       throw const ChaoxingException('该作业没有详情链接（可能未开放查看）');
     }
-    final result = await _getAuthed(Uri.parse(homework.url));
+    final uri = Uri.parse(homework.url);
+    final result = await _getAuthed(uri);
     if (_isLoginPage(result)) {
       throw const ChaoxingException('登录状态已失效，请重新登录', needLogin: true);
     }
-    return _parseHomeworkDetail(result.body, homework, DateTime.now());
+    final detail = _parseHomeworkDetail(result.body, homework, DateTime.now());
+    if (_hasDetailData(detail)) return detail;
+
+    // 拿到的是没有作业字段的空页面（会话被并发请求顶掉等），
+    // 重新登录换一个新会话后再请求一次。
+    var last = result;
+    try {
+      await ensureLogin(force: true);
+      last = await _get(uri);
+      if (_isLoginPage(last)) {
+        throw const ChaoxingException('登录状态已失效，请重新登录', needLogin: true);
+      }
+      final retried = _parseHomeworkDetail(last.body, homework, DateTime.now());
+      if (_hasDetailData(retried)) return retried;
+    } on ChaoxingException catch (e) {
+      if (e.needLogin) rethrow;
+    } catch (_) {
+      // 重新登录失败时保留下面的诊断信息
+    }
+    throw ChaoxingException('详情页没有返回作业信息（${_detailDiagnostics(last)}）');
+  }
+
+  /// 只把题量 / 满分 / 得分当作“详情页有效”，避免骨架页里的作答时间造成误判。
+  bool _hasDetailData(HomeworkDetail detail) =>
+      detail.questionCount != null ||
+      detail.fullScore != null ||
+      detail.score.isNotEmpty;
+
+  /// 详情页异常时的现场信息，便于定位是会话、跳转还是页面结构变化。
+  String _detailDiagnostics(_HttpResult result) {
+    final text = _stripTags(result.body);
+    final snippet = text.length <= 60 ? text : text.substring(0, 60);
+    return 'HTTP ${result.statusCode} · '
+        '${result.uri.host}${result.uri.path} · '
+        '正文 ${result.body.length} 字 · ${snippet.isEmpty ? '空' : snippet}';
   }
 
   /// 扫描所有课程的作业（含已提交 / 已截止），并补全截止时间。
@@ -325,11 +379,9 @@ class ChaoxingClient {
         'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
       );
       request.headers.set(HttpHeaders.acceptLanguageHeader, 'zh-CN,zh;q=0.9');
-      if (_cookies.isNotEmpty) {
-        request.headers.set(
-          HttpHeaders.cookieHeader,
-          _cookies.entries.map((e) => '${e.key}=${e.value}').join('; '),
-        );
+      final cookieHeader = _cookieHeaderFor(current.host);
+      if (cookieHeader.isNotEmpty) {
+        request.headers.set(HttpHeaders.cookieHeader, cookieHeader);
       }
       if (form != null) {
         request.headers.contentType = ContentType(
@@ -341,7 +393,7 @@ class ChaoxingClient {
       }
 
       final response = await request.close().timeout(_timeout);
-      _captureCookies(response);
+      _captureCookies(current, response);
 
       final location = response.headers.value(HttpHeaders.locationHeader);
       if (response.isRedirect && location != null && hop < 5) {
@@ -363,16 +415,53 @@ class ChaoxingClient {
     throw const ChaoxingException('请求重定向次数过多');
   }
 
-  void _captureCookies(HttpClientResponse response) {
+  /// 按域名收集请求应携带的 Cookie：精确域名优先，再按上级域兜底，
+  /// 与浏览器的行为一致；同名 Cookie 以更精确的域为准。
+  String _cookieHeaderFor(String host) {
+    final target = host.toLowerCase();
+    final domains = _cookies.keys.toList()
+      ..sort((a, b) => b.length.compareTo(a.length));
+    final seen = <String>{};
+    final parts = <String>[];
+    for (final domain in domains) {
+      if (domain.isNotEmpty &&
+          target != domain &&
+          !target.endsWith('.$domain')) {
+        continue;
+      }
+      _cookies[domain]!.forEach((name, value) {
+        if (seen.add(name)) parts.add('$name=$value');
+      });
+    }
+    return parts.join('; ');
+  }
+
+  void _captureCookies(Uri uri, HttpClientResponse response) {
     final values = response.headers[HttpHeaders.setCookieHeader];
     if (values == null) return;
     for (final raw in values) {
-      final pair = raw.split(';').first;
+      final segments = raw.split(';');
+      final pair = segments.first;
       final index = pair.indexOf('=');
       if (index <= 0) continue;
       final name = pair.substring(0, index).trim();
       final value = pair.substring(index + 1).trim();
-      if (name.isNotEmpty) _cookies[name] = value;
+      if (name.isEmpty) continue;
+
+      // 没有 Domain 属性时只属于当前主机；有则存到该域，供其子域共享。
+      var domain = uri.host.toLowerCase();
+      for (final segment in segments.skip(1)) {
+        final attr = segment.trim().toLowerCase();
+        if (attr.startsWith('domain=')) {
+          final rawDomain = attr.substring(7).trim();
+          domain = rawDomain.startsWith('.')
+              ? rawDomain.substring(1)
+              : rawDomain;
+          break;
+        }
+      }
+      if (domain.isEmpty) continue;
+      (_cookies[domain] ??= {})[name] = value;
     }
   }
 
