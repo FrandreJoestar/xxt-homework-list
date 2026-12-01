@@ -5,7 +5,6 @@ import 'dart:math';
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:encrypt/encrypt.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/homework.dart';
 import 'session_store.dart';
@@ -101,10 +100,6 @@ class ChaoxingClient {
   static const String _workListUrl =
       'https://mooc1.chaoxing.com/mooc2/work/list';
 
-  /// 手机版「作业」聚合列表：账号级接口，一次请求返回全部课程的作业。
-  /// 结构参考 chaoxing-list 的 extractTasks（#chaoxing-assignment-wrapper）。
-  static const String _workMobileListUrl =
-      'https://mooc1-api.chaoxing.com/work/stu-work';
   static const String _examListUrl =
       'https://mooc1.chaoxing.com/exam-ans/exam/test/examcode/examlist';
   static const String _examMobileListUrl =
@@ -256,8 +251,8 @@ class ChaoxingClient {
 
   /// 单门课的作业列表（尚未补截止时间）。
   ///
-  /// 作为账号级手机列表不可用时的回退路径。中间页必须带 `pageHeader=8`
-  /// （作业页签），否则部分课程返回的页面里没有 `workEnc` 签名字段。
+  /// 中间页必须带 `pageHeader=8`（作业页签），否则部分课程返回的页面里
+  /// 没有 `workEnc` 签名字段。
   Future<List<Homework>> fetchHomeworkList(Course course) async {
     final page = await _getAuthedRetry(
       Uri.parse(_courseMiddleUrl).replace(
@@ -304,31 +299,8 @@ class ChaoxingClient {
   /// 所以刷新抓截止时间时顺手把详情解析好缓存下来，点开卡片不再发第二次请求。
   final Map<String, HomeworkDetail> _detailCache = {};
 
-  /// 账号级作业列表（手机版）：一次请求返回全部课程的作业。
-  ///
-  /// 相比逐门课程取 `workEnc` 再读列表，这里只有 1 个请求，不会被限流，
-  /// 也不受课程数量影响，是作业列表的首选来源。返回的条目带有标题、
-  /// 状态、课程名与详情链接；剩余时间只用于兜底展示，精确截止时间仍需
-  /// 逐份读详情页（见 [fetchAllHomework]）。
-  Future<List<Homework>> fetchMobileHomework() async {
-    final result = await _getAuthedRetry(Uri.parse(_workMobileListUrl));
-    if (_isLoginPage(result)) {
-      throw const ChaoxingException('登录状态已失效，请重新登录', needLogin: true);
-    }
-    if (result.statusCode >= 400) {
-      throw ChaoxingException('手机版作业列表请求失败（${result.statusCode}）');
-    }
-    final body = result.body;
-    // 结构变化时必须报错而不是返回空列表，否则会误显示成“没有作业”。
-    final looksRight =
-        body.contains('chaoxing-assignment') ||
-        (body.contains('role="option"') && body.contains('taskrefId')) ||
-        body.contains('role=\'option\'');
-    if (!looksRight) {
-      throw const ChaoxingException('手机版作业列表结构已变化');
-    }
-    return parseMobileWorkList(body);
-  }
+  /// 本轮刷新是否已经命中风控验证码页；命中后不再继续读详情，避免越刷越封。
+  bool _antispiderHit = false;
 
   /// 单份作业详情：题量 / 满分 / 作答起止时间 / 得分。
   ///
@@ -377,7 +349,11 @@ class ChaoxingClient {
     if (hw.url.isEmpty) return hw;
     try {
       final page = await _getAuthedRetry(Uri.parse(hw.url));
-      if (_isLoginPage(page) || _isVerifyPage(page)) return hw;
+      if (_isLoginPage(page)) return hw;
+      if (_isVerifyPage(page)) {
+        _antispiderHit = true;
+        return hw;
+      }
       final detail = _parseHomeworkDetail(page.body, hw, DateTime.now());
       if (_hasDetailData(detail)) _detailCache[hw.url] = detail;
       return hw.copyWithDeadline(detail.deadline);
@@ -530,9 +506,8 @@ class ChaoxingClient {
 
   /// 读取作业与考试（含已提交 / 已截止），并补全截止时间。
   ///
-  /// 作业优先走账号级手机列表（1 个请求）；该接口不可用时才回退到
-  /// 逐门课程扫描。回退路径请求量大、容易被限流，因此并发压到 2，
-  /// 且每门课带一次重试。
+  /// 作业走逐门课程扫描（课程中间页取 `workEnc` → `mooc2/work/list`）。
+  /// 该路径请求量较大，因此并发压到 2，且每个请求带一次退避重试。
   Future<HomeworkFetchResult> fetchAllHomework({
     void Function(int done, int total)? onProgress,
   }) async {
@@ -541,6 +516,7 @@ class ChaoxingClient {
     final items = <Homework>[];
     var examFetchFailed = false;
     _detailCache.clear();
+    _antispiderHit = false;
 
     // 考试是账号级列表，与作业读取并行；立即接管错误，
     // 避免考试失败在作业扫描结束前变成未处理的异步异常。
@@ -549,33 +525,18 @@ class ChaoxingClient {
       onError: (_) => const _ExamFetchBundle(<Homework>[], true),
     );
 
-    List<Homework>? mobileItems;
-    try {
-      final fetched = await fetchMobileHomework();
-      // 接口不可用时常表现为返回空列表（而不是报错），这时要回退到
-      // 逐门课程扫描，否则会误显示成「没有作业」。
-      mobileItems = fetched.isEmpty ? null : fetched;
-    } catch (_) {
-      mobileItems = null;
-    }
-
-    if (mobileItems != null) {
-      items.addAll(await _fillDeadlines(mobileItems));
-    } else {
-      // 回退：逐门课程取 workEnc 再读作业列表。
-      var done = 0;
-      onProgress?.call(0, courses.length);
-      await _mapLimit<Course>(courses, 2, (course) async {
-        try {
-          final list = await fetchHomeworkList(course);
-          items.addAll(await _fillDeadlines(list));
-        } catch (_) {
-          failed.add(course.name);
-        }
-        done++;
-        onProgress?.call(done, courses.length);
-      });
-    }
+    var done = 0;
+    onProgress?.call(0, courses.length);
+    await _mapLimit<Course>(courses, 2, (course) async {
+      try {
+        final list = await fetchHomeworkList(course);
+        items.addAll(await _fillDeadlines(list));
+      } catch (_) {
+        failed.add(course.name);
+      }
+      done++;
+      onProgress?.call(done, courses.length);
+    });
 
     final examsResult = await examsFuture;
     items.addAll(examsResult.items);
@@ -589,14 +550,17 @@ class ChaoxingClient {
     );
   }
 
-  /// 逐份读取作业详情页补截止时间；已截止的条目不再请求（用不上）。
-  /// 并发压到 3：学习通对同一账号的并发请求比较敏感，过高会整批失败。
+  /// 抽取补充数据：给未交的作业抓一次详情页（同时拿到精确截止时间与详情），
+  /// 已交 / 已截止的不在刷新时请求，点开时再按需读取。
   ///
-  /// 每份作业只请求一次，同时解析截止时间与详情并缓存，点开卡片时不再重复
-  /// 访问同一地址（重复访问会触发 antispider 图片验证码）。
+  /// 学习通的 `work/task` 有明显风控：刷新时把几十份作业全读一遍很容易被
+  /// 301 到 antispider 验证码页，之后连详情都打不开。只读未交的几份可以把
+  /// 请求量压到个位数；一旦命中验证码页就停止本轮剩余的读取。
   Future<List<Homework>> _fillDeadlines(List<Homework> list) async {
     return _mapLimitResult<Homework, Homework>(list, 3, (hw) async {
+      if (_antispiderHit) return hw;
       if (hw.url.isEmpty || hw.deadline != null || hw.isExpired) return hw;
+      if (hw.isSubmitted) return hw;
       return _loadHomeworkDetail(hw);
     });
   }
@@ -824,165 +788,6 @@ class ChaoxingClient {
       );
     }
     return result;
-  }
-
-  /// 解析手机版作业列表（`mooc1-api.chaoxing.com/work/stu-work`）。
-  ///
-  /// 结构（参考 chaoxing-list 的 extractTasks）：
-  /// ```
-  /// #chaoxing-assignment-wrapper ul.nav > li[data="详情链接"]
-  ///   div[role=option]
-  ///     p                    标题
-  ///     span:nth-of-type(1)  状态（未交 / 已交）
-  ///     span:nth-of-type(2)  课程名
-  ///     span.fr              剩余时间（已截止 / 剩余 x 天）
-  /// ```
-  /// 该接口一次返回所有课程的作业，课程名直接来自条目，不再需要课程表映射。
-  @visibleForTesting
-  List<Homework> parseMobileWorkList(String html) {
-    final result = <Homework>[];
-    final seen = <String>{};
-
-    // 只在作业容器内匹配，避免误抓页面里其它列表。
-    var scope = html;
-    final wrapper = RegExp(
-      r'''id=["']chaoxing-assignment-wrapper["']''',
-      caseSensitive: false,
-    ).firstMatch(html);
-    if (wrapper != null) scope = html.substring(wrapper.start);
-
-    final items = RegExp(
-      r'<li\b([^>]*)>([\s\S]*?)</li>',
-      caseSensitive: false,
-    ).allMatches(scope);
-
-    for (final item in items) {
-      final attrs = item.group(1)!;
-      final body = item.group(2)!;
-      final hasOption = RegExp(
-        r'''role=["']option["']''',
-        caseSensitive: false,
-      ).hasMatch(body);
-      final rawData =
-          RegExp(
-            r'''\bdata=["']([^"']*)["']''',
-            caseSensitive: false,
-          ).firstMatch(attrs)?.group(1) ??
-          '';
-
-      // 只保留“带 role=option 的作业条目”，跳过导航项等噪声。
-      if (!hasOption || rawData.isEmpty) continue;
-
-      final titleMatch = RegExp(
-        r'<p\b[^>]*>([\s\S]*?)</p>',
-        caseSensitive: false,
-      ).firstMatch(body);
-      final title = titleMatch == null
-          ? ''
-          : _stripTags(titleMatch.group(1)!).trim();
-      if (title.isEmpty) continue;
-
-      // 参考脚本是 CSS 选择器 span:nth-of-type(1/2)：只看 div[role=option]
-      // 里的同级 span。标题 p 里可能嵌套 span（字数、图标），li 里 option
-      // 之外也可能有 span，因此先截到 role="option" 起、剔除 p，再按位置取。
-      final optionMark = RegExp(
-        r'''role=["']option["']''',
-        caseSensitive: false,
-      ).firstMatch(body);
-      var content = optionMark == null
-          ? body
-          : body.substring(optionMark.start);
-      content = content.replaceAll(
-        RegExp(r'<p\b[^>]*>[\s\S]*?</p>', caseSensitive: false),
-        '',
-      );
-
-      final spans = RegExp(
-        r'''<span\b([^>]*)>([\s\S]*?)</span>''',
-        caseSensitive: false,
-      ).allMatches(content).toList();
-      String spanText(int index) =>
-          index < spans.length ? _stripTags(spans[index].group(2)!).trim() : '';
-      String spanClass(int index) =>
-          index < spans.length ? (spans[index].group(1)!) : '';
-
-      bool isFr(int index) => RegExp(
-        r'''class=["'][^"']*\bfr\b''',
-        caseSensitive: false,
-      ).hasMatch(spanClass(index));
-
-      // 剩余时间在带 fr 类的 span 里（位置不固定），其余 span 按位置：
-      // 第 1 个是状态、第 2 个是课程名。
-      var leftTime = '';
-      final positional = <int>[];
-      for (var i = 0; i < spans.length; i++) {
-        if (isFr(i)) {
-          if (leftTime.isEmpty) leftTime = spanText(i);
-        } else {
-          positional.add(i);
-        }
-      }
-
-      final statusIndex = positional.isNotEmpty ? positional[0] : -1;
-      final courseIndex = positional.length > 1 ? positional[1] : -1;
-      final statusText = statusIndex >= 0 ? spanText(statusIndex) : '';
-      final statusClass = statusIndex >= 0 ? spanClass(statusIndex) : '';
-      final courseText = courseIndex >= 0 ? spanText(courseIndex) : '';
-
-      // 与参考脚本一致：状态 span 的 class 含 "status" 才是未交；
-      // 其余（已完成 / 已互评 / 待批阅 …）都算已提交，不能只看文字。
-      final classSaysPending = statusClass.contains('status');
-      final String statusText0;
-      if (classSaysPending && statusText != '已完成') {
-        statusText0 = statusText.isEmpty ? '未交' : statusText;
-      } else {
-        statusText0 = statusText;
-      }
-
-      final url = _normalizeWorkUrl(rawData);
-      if (url.isEmpty) continue;
-      if (!seen.add(url)) continue;
-
-      final expired =
-          leftTime.contains('已截止') ||
-          leftTime.contains('已结束') ||
-          leftTime.contains('已过期');
-      final status = expired && statusText0.isEmpty ? '已截止' : statusText0;
-
-      result.add(
-        Homework(
-          course: courseText,
-          title: title,
-          status: status,
-          url: url,
-          deadlineText: leftTime,
-          courseId: _queryOf(url, const ['courseId', 'moocId']),
-          classId: _queryOf(url, const ['classId', 'clazzId', 'clazzid']),
-        ),
-      );
-    }
-    return result;
-  }
-
-  /// 手机版条目的 data 有时是 `/mooc2/work/task?...` 相对地址。
-  String _normalizeWorkUrl(String raw) {
-    final value = _htmlUnescape(raw).trim();
-    if (value.isEmpty) return '';
-    if (value.startsWith('//')) return 'https:$value';
-    if (value.startsWith('/')) return 'https://mooc1.chaoxing.com$value';
-    if (!value.startsWith('http')) return '';
-    return value;
-  }
-
-  String _queryOf(String url, List<String> keys) {
-    try {
-      final uri = Uri.parse(url);
-      for (final key in keys) {
-        final value = uri.queryParameters[key]?.trim() ?? '';
-        if (value.isNotEmpty) return value;
-      }
-    } catch (_) {}
-    return '';
   }
 
   /// 解析新版考试表格。列顺序与学习通考试列表一致：

@@ -90,7 +90,7 @@ class Homework {
   }
 
   /// 是否已过截止时间。考试页面的“已结束”也按已截止归档；
-  /// 手机版作业列表的剩余时间（存在 deadlineText）写“已截止”同样算。
+  /// 列表里的剩余时间文案写“已截止”同样算。
   bool get isExpired {
     final states = '$status $examStatus $deadlineText';
     if (states.contains('已截止') ||
