@@ -117,7 +117,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                       const SizedBox(height: 10),
                       MiuixText(
-                        '读取你的课程作业与截止时间，\n一键同步到系统日历。',
+                        '读取你的课程作业、考试与截止时间，\n一键同步到系统日历。',
                         style: theme.textStyles.body2.copyWith(height: 1.6),
                         color: theme.colors.onSurfaceVariantSummary,
                       ),
@@ -135,7 +135,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           const SizedBox(width: 6),
                           Expanded(
                             child: MiuixText(
-                              '账号与密码仅保存在本机，用于自动登录和读取作业；本应用只读，不会提交任何作业。',
+                              '账号与密码仅保存在本机，用于自动登录和读取作业、考试；本应用只读，不会提交作业或考试。',
                               style: theme.textStyles.footnote2.copyWith(
                                 height: 1.5,
                               ),

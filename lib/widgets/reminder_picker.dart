@@ -77,7 +77,9 @@ class _ReminderPickerSheetState extends State<_ReminderPickerSheet> {
               ),
               const SizedBox(height: 6),
               MiuixText(
-                total > 0 ? '将在截止前 ${formatReminderLead(total)}提醒' : '请选择提醒时间',
+                total > 0
+                    ? '将在截止或开考前 ${formatReminderLead(total)}提醒'
+                    : '请选择提醒时间',
                 style: theme.textStyles.footnote1.copyWith(
                   fontWeight: FontWeight.w600,
                 ),
@@ -131,7 +133,7 @@ class _ReminderPickerSheetState extends State<_ReminderPickerSheet> {
               ),
               const SizedBox(height: 4),
               MiuixText(
-                '提醒时间 = 作业截止时间 − 提前量',
+                '提醒时间 = 截止时间 − 提前量',
                 style: theme.textStyles.footnote2,
                 color: theme.colors.onSurfaceVariantSummary,
               ),
