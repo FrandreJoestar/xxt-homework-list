@@ -20,6 +20,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # 需要完整 tag 历史，才能算出上一个版本用于生成 compare 链接
+          fetch-depth: 0
 
       - name: Resolve version
         id: version
