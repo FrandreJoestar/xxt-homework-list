@@ -240,6 +240,22 @@ enum HomeworkFilter {
   const HomeworkFilter(this.label);
 }
 
+/// 列表显示范围：作业与考试混排、只看作业、只看考试。
+enum HomeworkViewMode {
+  all('混合'),
+  homework('作业'),
+  exam('考试');
+
+  final String label;
+  const HomeworkViewMode(this.label);
+
+  bool matches(Homework homework) => switch (this) {
+    HomeworkViewMode.all => true,
+    HomeworkViewMode.homework => !homework.isExam,
+    HomeworkViewMode.exam => homework.isExam,
+  };
+}
+
 /// 按当前分类排序：未过期的按排序时间（作业截止 / 考试结束或开考）由近到远；
 /// 过期的按时间由近到远排在后面；“全部”里已截止的沉底。没有时间的排最后。
 List<Homework> sortedByFilter(List<Homework> source, HomeworkFilter filter) {

@@ -46,6 +46,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   bool _selectionMode = false;
   Duration _reminderLead = const Duration(hours: 2);
   int _selectedTab = 0;
+  HomeworkViewMode _viewMode = HomeworkViewMode.all;
+
+  /// 顶栏里显示范围切换行占用的高度（含与标题行的间距）。
+  static const double _viewSwitchHeight = 42;
+
   String? _progress;
   String? _error;
   bool _needLogin = false;
@@ -60,7 +65,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   double _autoScrollSpeed = 0;
   Duration _lastTickElapsed = Duration.zero;
 
-  final Map<HomeworkFilter, List<Homework>> _sortedCache = {};
+  final Map<String, List<Homework>> _sortedCache = {};
   List<Homework> _sortedSource = const [];
 
   HomeworkFilter get _filter => HomeworkFilter.values[_selectedTab];
@@ -70,16 +75,27 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   List<Homework> get _selectedItems =>
       _items.where((h) => _selectedIds.contains(h.id)).toList();
 
-  /// 按分类缓存排序结果，避免长按拖拽自动滚动时每帧重复排序。
+  /// 按「分类 + 显示范围」缓存排序结果，避免长按拖拽自动滚动时每帧重复排序。
   List<Homework> _sortedFor(HomeworkFilter filter) {
     if (!identical(_sortedSource, _items)) {
       _sortedCache.clear();
       _sortedSource = _items;
     }
+    final key = '${filter.name}|${_viewMode.name}';
     return _sortedCache.putIfAbsent(
-      filter,
-      () => sortedByFilter(_items, filter),
+      key,
+      () => sortedByFilter(_items.where(_viewMode.matches).toList(), filter),
     );
+  }
+
+  /// 切换只看作业 / 只看考试 / 混排。
+  void _selectViewMode(HomeworkViewMode mode) {
+    if (mode == _viewMode) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _viewMode = mode;
+      _sortedCache.clear();
+    });
   }
 
   ScrollController _scrollControllerFor(HomeworkFilter filter) =>
@@ -282,8 +298,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     _showMessage('已取消刷新');
   }
 
+  /// dock 上的计数随显示范围变化：只看考试时只统计考试。
   int _countOf(HomeworkFilter filter) =>
-      _items.where((h) => h.matches(filter)).length;
+      _items.where((h) => _viewMode.matches(h) && h.matches(filter)).length;
 
   void _showMessage(String message) {
     if (!mounted) return;
@@ -410,6 +427,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     final topEdge =
         media.padding.top +
         MiuixTopAppBarDefaults.smallTopAppBarCenterHeight +
+        _viewSwitchHeight +
         12;
     final bottomEdge = media.size.height - media.padding.bottom - 110;
 
@@ -676,12 +694,13 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     );
   }
 
-  /// 顶栏：标题靠左，右侧是圆形悬浮按钮，背景为上实下透明向下的渐变。
+  /// 顶栏：标题靠左，右侧是圆形悬浮按钮，背景为上实下透明向下的渐变；
+  /// 标题下方是「混合 / 作业 / 考试」显示范围切换。
   Widget _buildTopBar(MiuixThemeData theme) {
     final topInset = MediaQuery.paddingOf(context).top;
     final barHeight = MiuixTopAppBarDefaults.smallTopAppBarCenterHeight;
     return SizedBox(
-      height: topInset + barHeight,
+      height: topInset + barHeight + _viewSwitchHeight,
       child: Stack(
         children: [
           // 渐变背景只负责绘制，不拦截列表的滚动与点击。
@@ -694,10 +713,10 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     end: Alignment.bottomCenter,
                     colors: [
                       theme.colors.background.withValues(alpha: 0.98),
-                      theme.colors.background.withValues(alpha: 0.82),
+                      theme.colors.background.withValues(alpha: 0.9),
                       theme.colors.background.withValues(alpha: 0),
                     ],
-                    stops: const [0, 0.6, 1],
+                    stops: const [0, 0.68, 1],
                   ),
                 ),
               ),
@@ -705,26 +724,94 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           ),
           Padding(
             padding: EdgeInsets.only(top: topInset, left: 22, right: 14),
-            child: SizedBox(
-              height: barHeight,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: MiuixText(
-                      _selectionMode ? '已选 ${_selectedIds.length} 项' : '学习通作业本',
-                      style: theme.textStyles.title3,
-                      fontWeight: FontWeight.w500,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  height: barHeight,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: MiuixText(
+                          _selectionMode
+                              ? '已选 ${_selectedIds.length} 项'
+                              : '学习通作业本',
+                          style: theme.textStyles.title3,
+                          fontWeight: FontWeight.w500,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ..._buildTopBarActions(theme),
+                    ],
                   ),
-                  const SizedBox(width: 8),
-                  ..._buildTopBarActions(theme),
-                ],
-              ),
+                ),
+                const SizedBox(height: 4),
+                _buildViewModeSwitch(theme),
+              ],
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// 显示范围切换：一枚小型玻璃胶囊，三个分段互斥。
+  Widget _buildViewModeSwitch(MiuixThemeData theme) {
+    return Container(
+      height: 34,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(17),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.08),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(17),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            padding: const EdgeInsets.all(3),
+            color: theme.colors.surface.withValues(alpha: 0.72),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final mode in HomeworkViewMode.values)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _selectViewMode(mode),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      curve: Curves.easeOutCubic,
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      decoration: BoxDecoration(
+                        color: mode == _viewMode
+                            ? theme.colors.primary
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: MiuixText(
+                        mode.label,
+                        style: theme.textStyles.footnote1.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                        color: mode == _viewMode
+                            ? theme.colors.onPrimary
+                            : theme.colors.onSurfaceVariantSummary,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -928,6 +1015,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         top:
             MediaQuery.paddingOf(context).top +
             MiuixTopAppBarDefaults.smallTopAppBarCenterHeight +
+            _viewSwitchHeight +
             8,
       ),
       child: GestureDetector(
@@ -948,6 +1036,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             16,
             MediaQuery.paddingOf(context).top +
                 MiuixTopAppBarDefaults.smallTopAppBarCenterHeight +
+                _viewSwitchHeight +
                 12,
             16,
             24 + MediaQuery.paddingOf(context).bottom + 78,
@@ -1092,11 +1181,16 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Widget _buildEmpty(HomeworkFilter filter, MiuixThemeData theme) {
+    final noun = switch (_viewMode) {
+      HomeworkViewMode.all => '作业或考试',
+      HomeworkViewMode.homework => '作业',
+      HomeworkViewMode.exam => '考试',
+    };
     final (String title, String hint) = switch (filter) {
-      HomeworkFilter.all => ('还没有作业或考试', '下拉可刷新'),
-      HomeworkFilter.pending => ('没有待交任务', '当前作业和考试都已完成或已截止'),
-      HomeworkFilter.submitted => ('暂无已交任务', '已截止的作业和考试不会出现在这里'),
-      HomeworkFilter.expired => ('暂无已截止任务', '截止时间一过就会归档到这里'),
+      HomeworkFilter.all => ('还没有$noun', '下拉可刷新'),
+      HomeworkFilter.pending => ('没有待完成的$noun', '当前的都已提交或已截止'),
+      HomeworkFilter.submitted => ('暂无已交的$noun', '已截止的不会出现在这里'),
+      HomeworkFilter.expired => ('暂无已截止的$noun', '时间一过就会归档到这里'),
     };
     return SizedBox(
       height: 340,

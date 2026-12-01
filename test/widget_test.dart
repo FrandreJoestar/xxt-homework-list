@@ -92,6 +92,25 @@ void main() {
     expect(await cache.read(), isNull);
   });
 
+  test('显示范围可只看作业、只看考试或混排', () {
+    final work = homework('待提交', null);
+    final exam = Homework(
+      course: '测试课程',
+      title: '期末考试',
+      status: '未交',
+      kind: HomeworkKind.exam,
+    );
+
+    expect(HomeworkViewMode.all.matches(work), isTrue);
+    expect(HomeworkViewMode.all.matches(exam), isTrue);
+
+    expect(HomeworkViewMode.homework.matches(work), isTrue);
+    expect(HomeworkViewMode.homework.matches(exam), isFalse);
+
+    expect(HomeworkViewMode.exam.matches(exam), isTrue);
+    expect(HomeworkViewMode.exam.matches(work), isFalse);
+  });
+
   test('Cookie 按域名分桶保存，并兼容旧的扁平格式', () async {
     SharedPreferences.setMockInitialValues({
       'chaoxing_cookies': jsonEncode({'JSESSIONID': 'legacy'}),

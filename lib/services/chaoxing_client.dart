@@ -551,7 +551,10 @@ class ChaoxingClient {
 
     List<Homework>? mobileItems;
     try {
-      mobileItems = await fetchMobileHomework();
+      final fetched = await fetchMobileHomework();
+      // 接口不可用时常表现为返回空列表（而不是报错），这时要回退到
+      // 逐门课程扫描，否则会误显示成「没有作业」。
+      mobileItems = fetched.isEmpty ? null : fetched;
     } catch (_) {
       mobileItems = null;
     }
