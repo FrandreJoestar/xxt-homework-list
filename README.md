@@ -20,7 +20,7 @@
 
 界面基于 [`flutter_miuix`](https://github.com/ChuxinNeko/flutter_miuix) 重写为 HyperOS 风格：左侧标题的渐变透明顶栏、右侧圆形悬浮按钮、底部悬浮分类 dock、列表滚动时顶栏与 dock 一起隐藏、点开作业时卡片本体变形为详情面板。
 
-当前版本：**v1.3.5**
+当前版本：**v1.3.6**
 
 ## 功能特性
 
@@ -208,8 +208,8 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 
 ```json
 {
-  "version": "1.3.5",
-  "build": 10,
+  "version": "1.3.6",
+  "build": 11,
   "apkUrl": "https://github.com/FrandreJoestar/xxt-homework-list/releases/latest/download/xxt-homework-list.apk",
   "apkUrls": {
     "arm64-v8a": "https://github.com/FrandreJoestar/xxt-homework-list/releases/latest/download/xxt-homework-list-arm64-v8a.apk",
@@ -246,7 +246,7 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 
 **点击作业卡片没有反应？**
 
-详情需要联网读取作业详情页。若课程未开放作业详情、登录状态失效或网络异常，弹窗内会显示错误提示，此时仍可依据列表中的截止时间添加到日历。
+详情需要联网读取作业详情页。若课程未开放作业详情、登录状态失效或网络异常，弹窗内会显示错误提示，此时仍可依据列表中的截止时间添加到日历。若提示需要输入图片验证码，是学习通对同一页面的频繁访问限制，稍后重试或先在浏览器里打开该作业完成验证即可。
 
 **为什么启动时没有提示更新？**
 
@@ -265,6 +265,11 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 当前版本面向 Android，日历写入能力基于 Android `CalendarContract` 实现。
 
 ## 更新日志
+
+### v1.3.6
+
+- 修复刷新后打开作业详情拿不到题量 / 满分 / 得分的问题：学习通的作业页短时间内被重复访问会返回 antispider 图片验证码页，现在刷新抓截止时间时顺手解析并缓存详情，点开卡片不再对同一地址发第二次请求
+- 识别到验证码页 / 登录失效页时给出明确提示，不再显示一排「—」
 
 ### v1.3.5
 

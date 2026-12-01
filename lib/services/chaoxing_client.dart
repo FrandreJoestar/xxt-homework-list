@@ -250,12 +250,11 @@ class ChaoxingClient {
     return _parseHomeworkList(result.body, course.name);
   }
 
-  /// 从作业详情页解析截止时间；解析不到返回 null。
-  Future<DateTime?> fetchDeadline(String url) async {
-    if (url.isEmpty) return null;
-    final result = await _getAuthed(Uri.parse(url));
-    return _parseDeadline(result.body, DateTime.now());
-  }
+  /// 刷新时抓取过的作业详情（按详情 URL 索引）。
+  ///
+  /// 学习通的作业页短时间内被重复访问会触发 antispider 图片验证码，
+  /// 所以刷新抓截止时间时顺手把详情解析好缓存下来，点开卡片不再发第二次请求。
+  final Map<String, HomeworkDetail> _detailCache = {};
 
   /// 单份作业详情：题量 / 满分 / 作答起止时间 / 得分。
   ///
@@ -265,13 +264,17 @@ class ChaoxingClient {
     if (homework.url.isEmpty) {
       throw const ChaoxingException('该作业没有详情链接（可能未开放查看）');
     }
+    final cached = _detailCache[homework.url];
+    if (cached != null) return cached;
+
     final uri = Uri.parse(homework.url);
     final result = await _getAuthed(uri);
-    if (_isLoginPage(result)) {
-      throw const ChaoxingException('登录状态已失效，请重新登录', needLogin: true);
-    }
+    _throwIfLoginOrVerify(result);
     final detail = _parseHomeworkDetail(result.body, homework, DateTime.now());
-    if (_hasDetailData(detail)) return detail;
+    if (_hasDetailData(detail)) {
+      _detailCache[homework.url] = detail;
+      return detail;
+    }
 
     // 拿到的是没有作业字段的空页面（会话被并发请求顶掉等），
     // 重新登录换一个新会话后再请求一次。
@@ -279,11 +282,12 @@ class ChaoxingClient {
     try {
       await ensureLogin(force: true);
       last = await _get(uri);
-      if (_isLoginPage(last)) {
-        throw const ChaoxingException('登录状态已失效，请重新登录', needLogin: true);
-      }
+      _throwIfLoginOrVerify(last);
       final retried = _parseHomeworkDetail(last.body, homework, DateTime.now());
-      if (_hasDetailData(retried)) return retried;
+      if (_hasDetailData(retried)) {
+        _detailCache[homework.url] = retried;
+        return retried;
+      }
     } on ChaoxingException catch (e) {
       if (e.needLogin) rethrow;
     } catch (_) {
@@ -291,6 +295,38 @@ class ChaoxingClient {
     }
     throw ChaoxingException('详情页没有返回作业信息（${_detailDiagnostics(last)}）');
   }
+
+  /// 刷新时顺带抓一次作业页，同时解析截止时间与完整详情。
+  ///
+  /// 只请求一次是刻意的：详情页重复访问会触发学习通的反爬验证码。
+  Future<Homework> _loadHomeworkDetail(Homework hw) async {
+    if (hw.url.isEmpty) return hw;
+    try {
+      final page = await _getAuthed(Uri.parse(hw.url));
+      if (_isLoginPage(page) || _isVerifyPage(page)) return hw;
+      final detail = _parseHomeworkDetail(page.body, hw, DateTime.now());
+      if (_hasDetailData(detail)) _detailCache[hw.url] = detail;
+      return hw.copyWithDeadline(detail.deadline);
+    } catch (_) {
+      return hw;
+    }
+  }
+
+  void _throwIfLoginOrVerify(_HttpResult result) {
+    if (_isLoginPage(result)) {
+      throw const ChaoxingException('登录状态已失效，请重新登录', needLogin: true);
+    }
+    if (_isVerifyPage(result)) {
+      throw const ChaoxingException(
+        '学习通要求输入图片验证码（短时间内重复访问了同一页面），请稍后再试，'
+        '或先在浏览器里打开这份作业完成验证',
+      );
+    }
+  }
+
+  bool _isVerifyPage(_HttpResult result) =>
+      result.body.contains('antispiderShowVerify') ||
+      result.body.contains('请输入图片中的验证码');
 
   /// 只把题量 / 满分 / 得分当作“详情页有效”，避免骨架页里的作答时间造成误判。
   bool _hasDetailData(HomeworkDetail detail) =>
@@ -315,6 +351,7 @@ class ChaoxingClient {
     final failed = <String>[];
     final items = <Homework>[];
     var done = 0;
+    _detailCache.clear();
     onProgress?.call(0, courses.length);
 
     await _mapLimit<Course>(courses, 4, (course) async {
@@ -323,15 +360,7 @@ class ChaoxingClient {
         final withDeadline = await _mapLimitResult<Homework, Homework>(
           list,
           4,
-          (hw) async {
-            if (hw.url.isEmpty) return hw;
-            try {
-              final deadline = await fetchDeadline(hw.url);
-              return hw.copyWithDeadline(deadline);
-            } catch (_) {
-              return hw;
-            }
-          },
+          _loadHomeworkDetail,
         );
         items.addAll(withDeadline);
       } catch (_) {
