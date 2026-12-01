@@ -127,12 +127,37 @@ jobs:
           EOF
           cat version.json
 
+      - name: Prepare release notes
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          NOTES="$RUNNER_TEMP/release_notes.md"
+          # 更新日志以 README 的「更新日志」章节为准，截取当前版本段落作为 Release 正文
+          awk -v ver="$VERSION" '
+            $0 ~ "^### v" ver "$" { inside = 1; next }
+            inside && /^### v/ { exit }
+            inside { print }
+          ' README.md > "$NOTES"
+          if [ ! -s "$NOTES" ]; then
+            echo "README 中没有 v$VERSION 的更新日志，使用占位说明。"
+            echo "本次发布未记录更新日志。" > "$NOTES"
+          fi
+          PREV="$(git tag --list 'v*' --sort=-v:refname | grep -vx "v$VERSION" | head -n1 || true)"
+          if [ -n "$PREV" ]; then
+            printf '\n**完整变更**：https://github.com/%s/compare/%s...v%s\n' \
+              "$GITHUB_REPOSITORY" "$PREV" "$VERSION" >> "$NOTES"
+          fi
+          echo "notes=$NOTES" >> "$GITHUB_OUTPUT"
+          cat "$NOTES"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: 学习通作业本 v${{ steps.version.outputs.version }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.notes }}
           files: |
             xxt-homework-list.apk
             xxt-homework-list-arm64-v8a.apk

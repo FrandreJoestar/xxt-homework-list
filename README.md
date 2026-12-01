@@ -20,7 +20,7 @@
 
 界面基于 [`flutter_miuix`](https://github.com/ChuxinNeko/flutter_miuix) 重写为 HyperOS 风格：左侧标题的渐变透明顶栏、右侧圆形悬浮按钮、底部悬浮分类 dock、列表滚动时顶栏与 dock 一起隐藏、点开作业时卡片本体变形为详情面板。
 
-当前版本：**v1.3.6**
+当前版本：**v1.3.5**
 
 ## 功能特性
 
@@ -166,7 +166,7 @@ git push origin v1.2.0
 1. 构建通用 APK 与按 ABI 拆分的 APK（arm64-v8a / armeabi-v7a）；
 2. 上传 `xxt-homework-list.apk`、`xxt-homework-list-arm64-v8a.apk`、`xxt-homework-list-armeabi-v7a.apk`；
 3. 生成并上传 `version.json`；
-4. 创建或更新对应的 GitHub Release。
+4. 创建或更新对应的 GitHub Release，正文取自下方「更新日志」中该版本的段落。
 
 也可以在仓库 Actions 页面手动运行 `Release APK`，填写版本号。
 
@@ -208,8 +208,8 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 
 ```json
 {
-  "version": "1.3.6",
-  "build": 11,
+  "version": "1.3.5",
+  "build": 12,
   "apkUrl": "https://github.com/FrandreJoestar/xxt-homework-list/releases/latest/download/xxt-homework-list.apk",
   "apkUrls": {
     "arm64-v8a": "https://github.com/FrandreJoestar/xxt-homework-list/releases/latest/download/xxt-homework-list-arm64-v8a.apk",
@@ -266,16 +266,13 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 
 ## 更新日志
 
-### v1.3.6
+### v1.3.5
 
 - 修复刷新后打开作业详情拿不到题量 / 满分 / 得分的问题：学习通的作业页短时间内被重复访问会返回 antispider 图片验证码页，现在刷新抓截止时间时顺手解析并缓存详情，点开卡片不再对同一地址发第二次请求
 - 识别到验证码页 / 登录失效页时给出明确提示，不再显示一排「—」
-
-### v1.3.5
-
-- Cookie 改为按域名分桶保存：学习通各子域下发的同名会话 Cookie（JSESSIONID、route 等）不再互相覆盖，修复刷新后打开作业详情拿不到题量 / 满分 / 得分的问题
+- Cookie 改为按域名分桶保存：各子域下发的同名会话 Cookie（JSESSIONID、route 等）不再互相覆盖
 - 登录改为单飞：并发请求同时发现会话失效时共用一次登录，避免多次登录互相顶掉会话
-- 详情页没有返回作业信息时会自动重新登录并重试一次，仍失败则在弹窗内显示 HTTP 状态、最终地址与页面摘要，便于定位
+- 详情页异常时会自动重新登录重试一次，仍失败则在弹窗内显示 HTTP 状态、最终地址与页面摘要，便于定位
 
 ### v1.3.4
 
@@ -351,7 +348,6 @@ gh release create v1.2.0 build/app/outputs/flutter-apk/app-release.apk \
 - 每日一次自动获取 + 本地缓存
 - 长按多选、全选 / 反选 / 取消、拖动快速多选
 - 一键导入系统日历，截止前 2 小时提醒
-- 应用图标、包名与版权信息
 
 ## 免责声明
 
