@@ -59,6 +59,7 @@ class _XuexitongAppState extends State<XuexitongApp> {
   Future<void> _onLoggedOut() async {
     await _store.clear();
     await HomeworkCache().clear();
+    await HomeworkDetailStore().clear();
     if (!mounted) return;
     setState(() => _loggedIn = false);
   }

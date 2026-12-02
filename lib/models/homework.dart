@@ -216,6 +216,10 @@ class HomeworkDetail {
   final String durationText;
   final String examMethod;
 
+  /// 详情页提示“作业提交成功、提交后不允许查看或修改答案”，没有作答时间。
+  /// 这类作业已交且无法再操作，按已截止归档。
+  final bool closed;
+
   const HomeworkDetail({
     required this.title,
     this.status = '',
@@ -227,6 +231,7 @@ class HomeworkDetail {
     this.kind = HomeworkKind.homework,
     this.durationText = '',
     this.examMethod = '',
+    this.closed = false,
   });
 }
 
@@ -284,10 +289,14 @@ class HomeworkFetchResult {
   final int totalCourses;
   final bool examFetchFailed;
 
+  /// 本轮遇到学习通验证码风控，部分作业的截止时间没能读取。
+  final bool antispiderHit;
+
   const HomeworkFetchResult({
     required this.items,
     required this.failedCourses,
     required this.totalCourses,
     this.examFetchFailed = false,
+    this.antispiderHit = false,
   });
 }

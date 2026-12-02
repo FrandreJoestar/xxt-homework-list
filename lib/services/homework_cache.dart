@@ -126,3 +126,89 @@ class HomeworkCache {
     await prefs.remove(_legacyKey);
   }
 }
+
+/// 作业详情缓存：按详情 URL 保存解析结果。
+///
+/// 学习通短时间内重复访问同一作业页会返回 antispider 验证码页，刷新时抓过的
+/// 详情直接复用，跨启动也不必再请求一次。
+class HomeworkDetailStore {
+  static const String _key = 'homework_detail_cache_v1';
+  static const Duration ttl = Duration(hours: 24);
+
+  Future<Map<String, HomeworkDetail>> read() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_key);
+      if (raw == null || raw.isEmpty) return const {};
+
+      final map = jsonDecode(raw);
+      if (map is! Map) return const {};
+      final savedAt = DateTime.tryParse('${map['savedAt'] ?? ''}');
+      if (savedAt == null || DateTime.now().difference(savedAt) > ttl) {
+        return const {};
+      }
+
+      final items = map['items'];
+      if (items is! Map) return const {};
+      final result = <String, HomeworkDetail>{};
+      items.forEach((url, value) {
+        if (url is! String || value is! Map) return;
+        result[url] = HomeworkDetail(
+          title: '${value['title'] ?? ''}',
+          status: '${value['status'] ?? ''}',
+          questionCount: _intOf(value['questionCount']),
+          fullScore: _intOf(value['fullScore']),
+          startTime: _timeOf(value['startTime']),
+          deadline: _timeOf(value['deadline']),
+          score: '${value['score'] ?? ''}',
+          kind: value['kind'] == HomeworkKind.exam.name
+              ? HomeworkKind.exam
+              : HomeworkKind.homework,
+          durationText: '${value['durationText'] ?? ''}',
+          examMethod: '${value['examMethod'] ?? ''}',
+          closed: value['closed'] == true,
+        );
+      });
+      return result;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<void> save(Map<String, HomeworkDetail> details) async {
+    if (details.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _key,
+      jsonEncode({
+        'savedAt': DateTime.now().toIso8601String(),
+        'items': {
+          for (final entry in details.entries)
+            entry.key: {
+              'title': entry.value.title,
+              'status': entry.value.status,
+              'questionCount': entry.value.questionCount,
+              'fullScore': entry.value.fullScore,
+              'startTime': entry.value.startTime?.millisecondsSinceEpoch,
+              'deadline': entry.value.deadline?.millisecondsSinceEpoch,
+              'score': entry.value.score,
+              'kind': entry.value.kind.name,
+              'durationText': entry.value.durationText,
+              'examMethod': entry.value.examMethod,
+              'closed': entry.value.closed,
+            },
+        },
+      }),
+    );
+  }
+
+  Future<void> clear() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_key);
+  }
+
+  static int? _intOf(Object? value) => value is num ? value.toInt() : null;
+
+  static DateTime? _timeOf(Object? value) =>
+      value is num ? DateTime.fromMillisecondsSinceEpoch(value.toInt()) : null;
+}

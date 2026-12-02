@@ -92,6 +92,46 @@ void main() {
     expect(await cache.read(), isNull);
   });
 
+  test('作业详情缓存可跨启动复用，超过 24 小时丢弃', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = HomeworkDetailStore();
+    final deadline = DateTime.now().add(const Duration(days: 2));
+
+    await store.save({
+      'https://example.com/task/1': HomeworkDetail(
+        title: '第三章习题',
+        questionCount: 10,
+        fullScore: 100,
+        startTime: DateTime(2026, 11, 20, 8),
+        deadline: deadline,
+        score: '95',
+      ),
+    });
+
+    final cached = await store.read();
+    expect(cached.keys, ['https://example.com/task/1']);
+    final detail = cached.values.single;
+    expect(detail.questionCount, 10);
+    expect(detail.fullScore, 100);
+    expect(
+      detail.deadline?.millisecondsSinceEpoch,
+      deadline.millisecondsSinceEpoch,
+    );
+    expect(detail.score, '95');
+
+    SharedPreferences.setMockInitialValues({
+      'homework_detail_cache_v1': jsonEncode({
+        'savedAt': DateTime.now()
+            .subtract(const Duration(hours: 25))
+            .toIso8601String(),
+        'items': {
+          'https://example.com/task/2': {'title': '旧作业'},
+        },
+      }),
+    });
+    expect(await store.read(), isEmpty);
+  });
+
   test('显示范围可只看作业、只看考试或混排', () {
     final work = homework('待提交', null);
     final exam = Homework(

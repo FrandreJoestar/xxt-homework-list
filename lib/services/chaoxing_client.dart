@@ -2,18 +2,26 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data' show BytesBuilder;
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:encrypt/encrypt.dart';
 
 import '../models/homework.dart';
+import 'homework_cache.dart';
 import 'session_store.dart';
 
 class ChaoxingException implements Exception {
   final String message;
   final bool needLogin;
 
-  const ChaoxingException(this.message, {this.needLogin = false});
+  /// 被学习通 antispider 风控拦截，需要用户手动完成图片验证码。
+  final bool needVerify;
+
+  const ChaoxingException(
+    this.message, {
+    this.needLogin = false,
+    this.needVerify = false,
+  });
 
   @override
   String toString() => message;
@@ -53,6 +61,14 @@ class _ExamFetchBundle {
   const _ExamFetchBundle(this.items, this.failed);
 }
 
+/// 作业列表里的时间描述解析结果。
+class _ListDeadline {
+  final DateTime? deadline;
+  final String text;
+
+  const _ListDeadline(this.deadline, this.text);
+}
+
 /// 学习通（超星）只读客户端：登录 + 课程 / 作业 / 截止时间抓取。
 ///
 /// 协议参考 xuexitong-cli-main/xuexitong_mcp/client.py：
@@ -89,6 +105,7 @@ class ChaoxingClient {
   static const String _ua =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36';
+
   static const String _aesSecret = 'u2oh6Vu^HWe4_AES';
 
   static const String _baseUrl = 'https://i.chaoxing.com/base';
@@ -290,17 +307,105 @@ class ChaoxingClient {
     if (result.body.contains('没有此页面访问权限')) {
       throw ChaoxingException('课程「${course.name}」作业签名校验失败，请稍后重试');
     }
-    return _parseHomeworkList(result.body, course.name);
+    return parseHomeworkList(result.body, course.name);
   }
 
   /// 刷新时抓取过的作业详情（按详情 URL 索引）。
   ///
-  /// 学习通的作业页短时间内被重复访问会触发 antispider 图片验证码，
-  /// 所以刷新抓截止时间时顺手把详情解析好缓存下来，点开卡片不再发第二次请求。
+  /// 点开卡片、批量补全或验证码重试时解析到的详情都会缓存在这里，
+  /// 后续刷新可以直接复用，不必重新访问详情页。
   final Map<String, HomeworkDetail> _detailCache = {};
+
+  /// 详情缓存落盘，跨启动复用；24 小时后过期。
+  final HomeworkDetailStore _detailStore = HomeworkDetailStore();
+  bool _detailCacheLoaded = false;
+  Future<void>? _detailCacheLoading;
+
+  final Random _random = Random();
+
+  /// 验证码已完成：解除风控状态，允许之后的刷新继续读取。
+  void markAntispiderCleared() {
+    _antispiderHit = false;
+  }
+
+  static const String _antispiderReferer =
+      'https://mooc1.chaoxing.com/antispiderShowVerify.ac';
+
+  /// 读取风控验证码图片；失败返回 null。
+  ///
+  /// 验证码与当前会话绑定，取图后立刻把 Cookie 落盘，提交时用的还是同一会话。
+  Future<Uint8List?> fetchAntispiderCaptcha() async {
+    try {
+      final uri = Uri.parse(
+        'https://mooc1.chaoxing.com/processVerifyPng.ac'
+        '?t=${_random.nextInt(1 << 31)}',
+      );
+      final bytes = await _getBytes(
+        uri,
+        headers: {HttpHeaders.refererHeader: _antispiderReferer},
+      );
+      if (bytes == null || bytes.isEmpty) return null;
+      await _store.saveCookies(_cookies);
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 提交图片验证码；返回 true 表示校验通过、风控拦截已解除。
+  Future<bool> submitAntispiderCaptcha(String code) async {
+    final value = code.trim();
+    if (value.isEmpty) return false;
+    try {
+      final result = await _send(
+        'POST',
+        Uri.parse('https://mooc1.chaoxing.com/html/processVerify.ac'),
+        form: {'app': '0', 'ucode': value},
+        headers: {
+          HttpHeaders.refererHeader: _antispiderReferer,
+          'Origin': 'https://mooc1.chaoxing.com',
+        },
+      );
+      final ok = !_isVerifyPage(result);
+      await _store.saveCookies(_cookies);
+      if (ok) markAntispiderCleared();
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
 
   /// 本轮刷新是否已经命中风控验证码页；命中后不再继续读详情，避免越刷越封。
   bool _antispiderHit = false;
+
+  void _markAntispiderHit() {
+    _antispiderHit = true;
+  }
+
+  /// 首次用到详情时把磁盘缓存读进内存，失败就当作没有缓存。
+  Future<void> _ensureDetailCache() async {
+    if (_detailCacheLoaded) return;
+    _detailCacheLoading ??= () async {
+      final saved = await _detailStore.read();
+      for (final entry in saved.entries) {
+        _detailCache.putIfAbsent(entry.key, () => entry.value);
+      }
+      _detailCacheLoaded = true;
+    }();
+    await _detailCacheLoading;
+  }
+
+  void _rememberDetail(String url, HomeworkDetail detail) {
+    _detailCache[url] = detail;
+    _detailStore.save(_detailCache).ignore();
+  }
+
+  /// 解析指定 HTML 的详情（用于缓存命中或外部传入的页面），并写入缓存。
+  HomeworkDetail detailFromHtml(Homework homework, String html) {
+    final detail = _parseHomeworkDetail(html, homework, DateTime.now());
+    if (_hasDetailData(detail)) _rememberDetail(homework.url, detail);
+    return detail;
+  }
 
   /// 单份作业详情：题量 / 满分 / 作答起止时间 / 得分。
   ///
@@ -310,6 +415,7 @@ class ChaoxingClient {
     if (homework.url.isEmpty) {
       throw const ChaoxingException('该作业没有详情链接（可能未开放查看）');
     }
+    await _ensureDetailCache();
     final cached = _detailCache[homework.url];
     if (cached != null) return cached;
 
@@ -318,7 +424,7 @@ class ChaoxingClient {
     _throwIfLoginOrVerify(result);
     final detail = _parseHomeworkDetail(result.body, homework, DateTime.now());
     if (_hasDetailData(detail)) {
-      _detailCache[homework.url] = detail;
+      _rememberDetail(homework.url, detail);
       return detail;
     }
 
@@ -331,7 +437,7 @@ class ChaoxingClient {
       _throwIfLoginOrVerify(last);
       final retried = _parseHomeworkDetail(last.body, homework, DateTime.now());
       if (_hasDetailData(retried)) {
-        _detailCache[homework.url] = retried;
+        _rememberDetail(homework.url, retried);
         return retried;
       }
     } on ChaoxingException catch (e) {
@@ -342,34 +448,15 @@ class ChaoxingClient {
     throw ChaoxingException('详情页没有返回作业信息（${_detailDiagnostics(last)}）');
   }
 
-  /// 刷新时顺带抓一次作业页，同时解析截止时间与完整详情。
-  ///
-  /// 只请求一次是刻意的：详情页重复访问会触发学习通的反爬验证码。
-  Future<Homework> _loadHomeworkDetail(Homework hw) async {
-    if (hw.url.isEmpty) return hw;
-    try {
-      final page = await _getAuthedRetry(Uri.parse(hw.url));
-      if (_isLoginPage(page)) return hw;
-      if (_isVerifyPage(page)) {
-        _antispiderHit = true;
-        return hw;
-      }
-      final detail = _parseHomeworkDetail(page.body, hw, DateTime.now());
-      if (_hasDetailData(detail)) _detailCache[hw.url] = detail;
-      return hw.copyWithDeadline(detail.deadline);
-    } catch (_) {
-      return hw;
-    }
-  }
-
   void _throwIfLoginOrVerify(_HttpResult result) {
     if (_isLoginPage(result)) {
       throw const ChaoxingException('登录状态已失效，请重新登录', needLogin: true);
     }
     if (_isVerifyPage(result)) {
+      _markAntispiderHit();
       throw const ChaoxingException(
-        '学习通要求输入图片验证码（短时间内重复访问了同一页面），请稍后再试，'
-        '或先在浏览器里打开这份作业完成验证',
+        '学习通要求输入图片验证码（短时间内重复访问了同一页面），请完成验证后重试',
+        needVerify: true,
       );
     }
   }
@@ -380,6 +467,7 @@ class ChaoxingClient {
 
   /// 只把题量 / 满分 / 得分当作“详情页有效”，避免骨架页里的作答时间造成误判。
   bool _hasDetailData(HomeworkDetail detail) =>
+      detail.closed ||
       detail.questionCount != null ||
       detail.fullScore != null ||
       detail.score.isNotEmpty;
@@ -415,15 +503,19 @@ class ChaoxingClient {
       // 保留手机版回退机会；手机版也没有结果时再向页面报告。
       tableFailed = true;
     }
-    try {
-      final result = await _getAuthed(Uri.parse(_examMobileListUrl));
-      if (result.statusCode >= 400 ||
-          (!result.body.contains('ks_list') && !result.body.contains('暂无考试'))) {
-        throw const ChaoxingException('手机版考试列表请求失败');
+    // 只有主来源失败或为空时才请求手机版，正常情况少发一次请求。
+    if (tableExams == null || tableExams.isEmpty) {
+      try {
+        final result = await _getAuthed(Uri.parse(_examMobileListUrl));
+        if (result.statusCode >= 400 ||
+            (!result.body.contains('ks_list') &&
+                !result.body.contains('暂无考试'))) {
+          throw const ChaoxingException('手机版考试列表请求失败');
+        }
+        mobileExams = parseMobileExamList(result.body);
+      } catch (_) {
+        // 单个来源失败不影响另一个来源展示。
       }
-      mobileExams = parseMobileExamList(result.body);
-    } catch (_) {
-      // 单个来源失败不影响另一个来源展示。
     }
 
     if (tableExams == null && mobileExams == null) {
@@ -504,10 +596,11 @@ class ChaoxingClient {
     }).toList();
   }
 
-  /// 读取作业与考试（含已提交 / 已截止），并补全截止时间。
+  /// 读取作业与考试（含已提交 / 已截止），并用本地详情缓存补截止时间。
   ///
   /// 作业走逐门课程扫描（课程中间页取 `workEnc` → `mooc2/work/list`）。
   /// 该路径请求量较大，因此并发压到 2，且每个请求带一次退避重试。
+  /// 刷新只发列表请求，不再逐份读取详情页，避免触发 antispider 风控。
   Future<HomeworkFetchResult> fetchAllHomework({
     void Function(int done, int total)? onProgress,
   }) async {
@@ -515,7 +608,7 @@ class ChaoxingClient {
     final failed = <String>[];
     final items = <Homework>[];
     var examFetchFailed = false;
-    _detailCache.clear();
+    await _ensureDetailCache();
     _antispiderHit = false;
 
     // 考试是账号级列表，与作业读取并行；立即接管错误，
@@ -530,7 +623,7 @@ class ChaoxingClient {
     await _mapLimit<Course>(courses, 2, (course) async {
       try {
         final list = await fetchHomeworkList(course);
-        items.addAll(await _fillDeadlines(list));
+        items.addAll(_applyCachedDetails(list));
       } catch (_) {
         failed.add(course.name);
       }
@@ -547,22 +640,29 @@ class ChaoxingClient {
       failedCourses: failed,
       totalCourses: courses.length,
       examFetchFailed: examFetchFailed,
+      antispiderHit: _antispiderHit,
     );
   }
 
-  /// 抽取补充数据：给未交的作业抓一次详情页（同时拿到精确截止时间与详情），
-  /// 已交 / 已截止的不在刷新时请求，点开时再按需读取。
+  /// 用本地详情缓存补截止时间；刷新本身不请求详情页。
   ///
-  /// 学习通的 `work/task` 有明显风控：刷新时把几十份作业全读一遍很容易被
-  /// 301 到 antispider 验证码页，之后连详情都打不开。只读未交的几份可以把
-  /// 请求量压到个位数；一旦命中验证码页就停止本轮剩余的读取。
-  Future<List<Homework>> _fillDeadlines(List<Homework> list) async {
-    return _mapLimitResult<Homework, Homework>(list, 3, (hw) async {
-      if (_antispiderHit) return hw;
-      if (hw.url.isEmpty || hw.deadline != null || hw.isExpired) return hw;
-      if (hw.isSubmitted) return hw;
-      return _loadHomeworkDetail(hw);
-    });
+  /// 学习通列表接口不提供已交作业的截止时间，而详情页重复访问很容易触发
+  /// antispider 验证码。因此刷新只发列表请求，能对上的条目直接复用 24 小时
+  /// 内的详情缓存（含「提交后不允许查看」按已截止归档），缺失的留给用户
+  /// 点开卡片或「补全截止时间」时再读。
+  List<Homework> _applyCachedDetails(List<Homework> list) {
+    return [for (final hw in list) _withCachedDetail(hw)];
+  }
+
+  Homework _withCachedDetail(Homework hw) {
+    if (hw.url.isEmpty || hw.deadline != null) return hw;
+    final cached = _detailCache[hw.url];
+    if (cached == null) return hw;
+    if (cached.deadline != null) return hw.copyWithDeadline(cached.deadline);
+    if (cached.closed && !hw.isExpired) {
+      return hw.copyWithDeadline(null, '已截止');
+    }
+    return hw;
   }
 
   // ------------------------------------------------------------ HTTP
@@ -571,12 +671,44 @@ class ChaoxingClient {
     return _send('GET', uri).timeout(_timeout);
   }
 
+  /// 取二进制内容（验证码图片等），失败返回 null。
+  Future<Uint8List?> _getBytes(
+    Uri uri, {
+    Map<String, String>? headers,
+  }) async {
+    final request = await _http.openUrl('GET', uri);
+    request.followRedirects = true;
+    request.headers.set(HttpHeaders.userAgentHeader, _ua);
+    final cookieHeader = _cookieHeaderFor(uri.host);
+    if (cookieHeader.isNotEmpty) {
+      request.headers.set(HttpHeaders.cookieHeader, cookieHeader);
+    }
+    headers?.forEach((key, value) => request.headers.set(key, value));
+    final response = await request.close().timeout(_timeout);
+    _captureCookies(uri, response);
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response) {
+      builder.add(chunk);
+    }
+    if (response.statusCode != 200) return null;
+    return builder.takeBytes();
+  }
+
   Future<_HttpResult> _getAuthed(Uri uri) async {
     await ensureLogin();
     var result = await _get(uri);
     if (_isLoginPage(result)) {
       await ensureLogin(force: true);
       result = await _get(uri);
+    }
+    // 列表接口也可能被 302 到 antispider 页；这里当成独立的验证状态上报，
+    // 避免页面被解析成空列表后静默丢数据。
+    if (_isVerifyPage(result)) {
+      _markAntispiderHit();
+      throw const ChaoxingException(
+        '学习通要求输入图片验证码（短时间内重复访问了同一页面），请完成验证后重试',
+        needVerify: true,
+      );
     }
     return result;
   }
@@ -595,6 +727,8 @@ class ChaoxingClient {
         }
         return result;
       } catch (error) {
+        // 风控验证码重试没有意义，直接交给调用方处理。
+        if (error is ChaoxingException && error.needVerify) rethrow;
         if (attempt >= retries) rethrow;
         attempt++;
         await Future<void>.delayed(Duration(milliseconds: 400 * attempt));
@@ -606,12 +740,14 @@ class ChaoxingClient {
     String method,
     Uri uri, {
     Map<String, String>? form,
+    Map<String, String>? headers,
   }) async {
     var current = uri;
     for (var hop = 0; hop < 6; hop++) {
       final request = await _http.openUrl(method, current);
       request.followRedirects = false;
       request.headers.set(HttpHeaders.userAgentHeader, _ua);
+      headers?.forEach((key, value) => request.headers.set(key, value));
       request.headers.set(
         HttpHeaders.acceptHeader,
         'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
@@ -767,27 +903,87 @@ class ChaoxingClient {
     return result;
   }
 
-  List<Homework> _parseHomeworkList(String html, String courseName) {
+  List<Homework> parseHomeworkList(
+    String html,
+    String courseName, {
+    DateTime? now,
+  }) {
+    final base = now ?? DateTime.now();
     final result = <Homework>[];
-    final reg = RegExp(
-      r'<li onclick="goTask\(this\);" data="([^"]+)"[\s\S]*?'
-      r'<p class="overHidden2 fl">([^<]+)</p>[\s\S]*?'
-      r'<p class="status fl">([^<]*)</p>',
-    );
-    for (final match in reg.allMatches(html)) {
-      final rawUrl = _htmlUnescape(match.group(1)!).trim();
-      final title = _htmlUnescape(match.group(2)!).trim();
-      final status = _htmlUnescape(match.group(3)!).trim();
+    final itemReg = RegExp(r'<li\b([^>]*)>([\s\S]*?)</li>', caseSensitive: false);
+    for (final item in itemReg.allMatches(html)) {
+      final attrs = item.group(1) ?? '';
+      if (!attrs.contains('goTask')) continue;
+      final rawUrl = RegExp(
+        r'''\bdata=["']([^"']+)["']''',
+        caseSensitive: false,
+      ).firstMatch(attrs)?.group(1);
+      if (rawUrl == null) continue;
+
+      final body = item.group(2)!;
+      final title = _classText(body, 'overHidden2');
+      if (title.isEmpty) continue;
+      final status = _classText(body, 'status');
+      // 列表条目自带“剩余 3 天 / 已结束”这类时间描述，直接反推截止时间，
+      // 不必再逐份打开详情页（详情页访问太频繁会触发风控）。
+      final timeText = _classText(body, 'time');
+      final parsed = _parseListDeadline(timeText, base);
+
       result.add(
         Homework(
           course: courseName,
-          title: title.isEmpty ? '未命名作业' : title,
+          title: title,
           status: status,
-          url: _decodeUrl(rawUrl),
+          url: _decodeUrl(_htmlUnescape(rawUrl).trim()),
+          deadline: parsed.deadline,
+          deadlineText: parsed.text,
         ),
       );
     }
     return result;
+  }
+
+  /// 取 `class` 含 [className] 的元素的纯文本（学习通有的用 `<p>`，有的用 `<span>`）。
+  String _classText(String html, String className) {
+    final match = RegExp(
+      '<([a-zA-Z][a-zA-Z0-9]*)\\b[^>]*\\bclass="[^"]*\\b$className\\b[^"]*"[^>]*>'
+      '([\\s\\S]*?)</\\1>',
+      caseSensitive: false,
+    ).firstMatch(html);
+    return match == null ? '' : _stripTags(match.group(2)!);
+  }
+
+  /// 把作业列表里的「剩余90小时37分钟 / 已结束」解析成绝对截止时间。
+  ///
+  /// 相对描述以本次列表请求时刻为基准反推，误差在秒级，足够用于分类与提醒。
+  _ListDeadline _parseListDeadline(String raw, DateTime now) {
+    final text = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (text.isEmpty) return const _ListDeadline(null, '');
+    final compact = text.replaceAll(' ', '');
+    if (compact.contains('已结束') ||
+        compact.contains('已过期') ||
+        compact.contains('已截止')) {
+      return _ListDeadline(now, text);
+    }
+    if (compact.contains('即将结束') || compact.contains('马上截止')) {
+      return _ListDeadline(now.add(const Duration(minutes: 1)), text);
+    }
+
+    final days = RegExp(r'(\d+)\s*天').firstMatch(compact);
+    final hours = RegExp(r'(\d+)\s*(?:小时|时)').firstMatch(compact);
+    final minutes = RegExp(r'(\d+)\s*分钟').firstMatch(compact);
+    if (days != null || hours != null || minutes != null) {
+      final total =
+          (int.tryParse(days?.group(1) ?? '') ?? 0) * 1440 +
+          (int.tryParse(hours?.group(1) ?? '') ?? 0) * 60 +
+          (int.tryParse(minutes?.group(1) ?? '') ?? 0);
+      return _ListDeadline(now.add(Duration(minutes: total)), text);
+    }
+
+    // 少数页面直接给出绝对时间（12-03 23:55 / 2026-12-03 23:55）。
+    final absolute = _parseDetailTime(text, now);
+    if (absolute != null) return _ListDeadline(absolute, text);
+    return _ListDeadline(null, text);
   }
 
   /// 解析新版考试表格。列顺序与学习通考试列表一致：
@@ -1211,6 +1407,13 @@ class ChaoxingClient {
     }
     deadline ??= _parseDeadline(html, now);
 
+    // “作业提交成功…本作业提交后不允许查看或修改答案”没有作答时间，
+    // 但作业已经交过且关闭，按已截止处理。
+    final closed =
+        text.contains('提交后不允许查看') ||
+        text.contains('不允许查看或修改答案') ||
+        (text.contains('作业提交成功') && text.contains('提交时间'));
+
     return HomeworkDetail(
       title: title,
       status: homework.status,
@@ -1223,6 +1426,7 @@ class ChaoxingClient {
       startTime: startTime,
       deadline: deadline,
       score: scoreMatch?.group(1) ?? '',
+      closed: closed,
     );
   }
 
@@ -1337,26 +1541,5 @@ class ChaoxingClient {
     }
 
     await Future.wait(List.generate(min(limit, input.length), (_) => worker()));
-  }
-
-  Future<List<R>> _mapLimitResult<T, R>(
-    List<T> input,
-    int limit,
-    Future<R> Function(T item) action,
-  ) async {
-    if (input.isEmpty) return <R>[];
-    final output = List<R?>.filled(input.length, null);
-    var index = 0;
-    Future<void> worker() async {
-      while (true) {
-        final current = index;
-        index++;
-        if (current >= input.length) return;
-        output[current] = await action(input[current]);
-      }
-    }
-
-    await Future.wait(List.generate(min(limit, input.length), (_) => worker()));
-    return output.cast<R>();
   }
 }

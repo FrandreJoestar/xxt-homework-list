@@ -13,6 +13,7 @@ import '../services/homework_cache.dart';
 import '../services/session_store.dart';
 import '../utils/reminder_text.dart';
 import '../widgets/card_morph_transition.dart';
+import '../widgets/antispider_dialogs.dart';
 import '../widgets/reminder_picker.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -40,6 +41,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   List<Homework> _items = [];
   List<String> _failedCourses = [];
   bool _examFetchFailed = false;
+  bool _antispiderHit = false;
+  int _totalCourses = 0;
+
   bool _loading = true;
   bool _refreshing = false;
   bool _importing = false;
@@ -252,20 +256,25 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         cancel.future.then((_) => null),
       ]);
       if (result == null || !mounted || epoch != _loadEpoch) return;
+      final merged = _mergeKnownItems(result);
       setState(() {
-        _items = result.items;
+        _items = merged;
         _failedCourses = result.failedCourses;
         _examFetchFailed = result.examFetchFailed;
+        _antispiderHit = result.antispiderHit;
+        _totalCourses = result.totalCourses;
         _loading = false;
         _refreshing = false;
         _progress = null;
       });
-      _cache.save(result).ignore();
+      _saveCache();
     } on ChaoxingException catch (e) {
       if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         _error = e.message;
         _needLogin = e.needLogin;
+        // 风控验证是独立状态：即使本轮刷新中断，也要让提示条出现。
+        if (e.needVerify) _antispiderHit = true;
         _loading = false;
         _refreshing = false;
         _progress = null;
@@ -305,6 +314,54 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   void _showMessage(String message) {
     if (!mounted) return;
     _snackbarHost.showSnackbar(message);
+  }
+
+  /// 刷新只拉列表，列表接口不提供已交作业的截止时间。这里把本地已知的
+  /// 截止时间并回新列表，并沿用读取失败课程 / 考试的旧条目，避免一次风控
+  /// 就让大量作业退回「截止时间未知」。
+  List<Homework> _mergeKnownItems(HomeworkFetchResult result) {
+    if (_items.isEmpty) return result.items;
+    final known = {for (final hw in _items) hw.id: hw};
+    final freshIds = <String>{};
+    final merged = <Homework>[];
+    for (final hw in result.items) {
+      freshIds.add(hw.id);
+      merged.add(_mergeDeadline(hw, known[hw.id]));
+    }
+    for (final hw in _items) {
+      if (freshIds.contains(hw.id)) continue;
+      final keep = hw.isExam
+          ? result.examFetchFailed
+          : result.failedCourses.contains(hw.course);
+      if (keep) merged.add(hw);
+    }
+    return merged;
+  }
+
+  Homework _mergeDeadline(Homework fresh, Homework? known) {
+    if (known == null) return fresh;
+    if (fresh.deadline != null || fresh.deadlineText.isNotEmpty) return fresh;
+    if (known.deadline != null) {
+      return fresh.copyWithDeadline(known.deadline, known.deadlineText);
+    }
+    if (known.deadlineText.isNotEmpty) {
+      return fresh.copyWithDeadline(null, known.deadlineText);
+    }
+    return fresh;
+  }
+
+  void _saveCache() {
+    _cache
+        .save(
+          HomeworkFetchResult(
+            items: _items,
+            failedCourses: _failedCourses,
+            totalCourses: _totalCourses,
+            examFetchFailed: _examFetchFailed,
+            antispiderHit: _antispiderHit,
+          ),
+        )
+        .ignore();
   }
 
   // ------------------------------------------------------------ 多选
@@ -511,9 +568,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       pageBuilder: (context, animation, secondaryAnimation) =>
           _HomeworkDetailDialog(
             homework: homework,
-            load: () async => homework.isExam
-                ? homework.toDetail()
-                : await _client.fetchHomeworkDetail(homework),
+            load: () => _loadDetail(homework),
           ),
       transitionBuilder: (context, animation, secondaryAnimation, child) =>
           CardMorphTransition(
@@ -541,6 +596,214 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     final deadline = detail.deadline ?? homework.deadline;
     if (deadline == null) return;
     await _addSingleToCalendar(homework.copyWithDeadline(deadline));
+  }
+
+  /// 读取详情；命中风控验证码时弹窗让用户输入，通过后重试。
+  ///
+  /// 读取成功后立即把截止时间回填到列表并收起风控提示条，不必等用户把
+  /// 详情弹窗关掉。
+  Future<HomeworkDetail> _loadDetail(Homework homework) async {
+    if (homework.isExam) return homework.toDetail();
+    var verifyAttempts = 0;
+    while (true) {
+      try {
+        final detail = await _client.fetchHomeworkDetail(homework);
+        _client.markAntispiderCleared();
+        _applyDetail(homework, detail, clearAntispider: true);
+        return detail;
+      } on ChaoxingException catch (e) {
+        if (!e.needVerify || verifyAttempts >= 2 || !mounted) rethrow;
+        verifyAttempts++;
+        final ok = await _solveAntispider();
+        if (!ok) rethrow;
+      }
+    }
+  }
+
+  /// 弹出图片验证码输入框；返回是否验证通过。
+  Future<bool> _solveAntispider() {
+    return showAntispiderCaptchaDialog(
+      context,
+      loadImage: _client.fetchAntispiderCaptcha,
+      onSubmit: _client.submitAntispiderCaptcha,
+    );
+  }
+
+  /// 详情合并回列表条目：有截止时间就用；“提交后不允许查看”按已截止归档。
+  Homework _withDetail(Homework homework, HomeworkDetail detail) {
+    if (detail.deadline != null) {
+      return homework.copyWithDeadline(detail.deadline);
+    }
+    if (detail.closed && !homework.isExpired) {
+      return homework.copyWithDeadline(null, '已截止');
+    }
+    return homework;
+  }
+
+  /// 把详情里的截止时间回填到列表，让「未交 / 已截止」分类和卡片立即刷新。
+  void _applyDetail(
+    Homework homework,
+    HomeworkDetail detail, {
+    bool clearAntispider = false,
+  }) {
+    if (!mounted) return;
+    final index = _items.indexWhere((hw) => hw.id == homework.id);
+    if (index < 0) return;
+    final current = _items[index];
+    final next = _withDetail(current, detail);
+    final changed =
+        current.deadline != next.deadline ||
+        current.deadlineText != next.deadlineText;
+    final items = changed
+        ? (List<Homework>.of(_items)..[index] = next)
+        : _items;
+    setState(() {
+      _items = items;
+      if (clearAntispider) _antispiderHit = false;
+    });
+    if (changed || clearAntispider) _saveCache();
+  }
+
+  bool _batchFilling = false;
+
+  /// 批量补全缺失的截止时间（全部条目，不设上限）。
+  ///
+  /// 学习通的列表接口不提供已交作业的截止时间，只能逐份读详情；中途命中
+  /// 图片验证码时弹窗让用户输入，验证通过后自动继续。
+  Future<void> _fillMissingDeadlines() async {
+    if (_batchFilling) return;
+    final missing = _items
+        .where(
+          (hw) =>
+              !hw.isExam &&
+              hw.url.isNotEmpty &&
+              hw.deadline == null &&
+              !hw.isExpired,
+        )
+        .toList();
+    // 已交的排前面：它们是否过期决定了分类是否正确。
+    final targets = <Homework>[
+      ...missing.where((hw) => hw.isSubmitted),
+      ...missing.where((hw) => !hw.isSubmitted),
+    ];
+    if (targets.isEmpty) {
+      setState(() => _antispiderHit = false);
+      _showMessage('没有需要补全的截止时间');
+      return;
+    }
+
+    final progress = ValueNotifier<DeadlineBatchProgress>(
+      DeadlineBatchProgress(done: 0, total: targets.length),
+    );
+    var cancelled = false;
+    var aborted = false;
+    var filled = 0;
+    final updated = <String, Homework>{};
+    _batchFilling = true;
+    unawaited(
+      showDeadlineBatchDialog(
+        context,
+        progress: progress,
+        onCancel: () {
+          cancelled = true;
+          progress.value = DeadlineBatchProgress(
+            done: progress.value.done,
+            total: targets.length,
+            title: progress.value.title,
+            stopping: true,
+          );
+        },
+      ),
+    );
+
+    try {
+      await _client.ensureLogin();
+      var index = 0;
+      var verifyAttempts = 0;
+      while (index < targets.length && !cancelled) {
+        final hw = targets[index];
+        progress.value = DeadlineBatchProgress(
+          done: index,
+          total: targets.length,
+          title: hw.title,
+        );
+        HomeworkDetail detail;
+        try {
+          detail = await _client.fetchHomeworkDetail(hw);
+        } on ChaoxingException catch (e) {
+          if (e.needLogin) {
+            aborted = true;
+            break;
+          }
+          if (e.needVerify) {
+            if (!mounted) break;
+            verifyAttempts++;
+            if (verifyAttempts > 3) {
+              aborted = true;
+              break;
+            }
+            progress.value = DeadlineBatchProgress(
+              done: index,
+              total: targets.length,
+              title: hw.title,
+              waitingVerify: true,
+            );
+            final ok = await _solveAntispider();
+            if (!ok) {
+              cancelled = true;
+              break;
+            }
+            continue;
+          }
+          index++;
+          verifyAttempts = 0;
+          await _pauseBetweenDetails();
+          continue;
+        } catch (_) {
+          index++;
+          verifyAttempts = 0;
+          await _pauseBetweenDetails();
+          continue;
+        }
+
+        verifyAttempts = 0;
+        final next = _withDetail(hw, detail);
+        if (!identical(next, hw)) {
+          updated[hw.id] = next;
+          if (detail.deadline != null || detail.closed) filled++;
+        }
+        index++;
+        if (!cancelled) await _pauseBetweenDetails();
+      }
+    } finally {
+      _batchFilling = false;
+      if (mounted) {
+        setState(() {
+          if (updated.isNotEmpty) {
+            _items = [for (final hw in _items) updated[hw.id] ?? hw];
+          }
+          // 只有完整跑完才认为风控已解除；中断或取消时保留提示条。
+          if (!aborted && !cancelled) _antispiderHit = false;
+        });
+        if (updated.isNotEmpty) _saveCache();
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+    }
+
+    if (!mounted) return;
+    if (aborted) {
+      _showMessage('补全中断：登录状态失效或验证多次未通过');
+    } else if (cancelled) {
+      _showMessage('已停止，本次补全 $filled 项');
+    } else {
+      _showMessage(
+        filled == 0 ? '页面里没有提供截止时间' : '已补全 $filled/${targets.length} 项截止时间',
+      );
+    }
+  }
+
+  Future<void> _pauseBetweenDetails() async {
+    await Future<void>.delayed(const Duration(milliseconds: 600));
   }
 
   /// 卡片在屏幕上的位置，作为详情弹窗展开动画的起点。
@@ -915,6 +1178,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           entry: MiuixDropdownEntry(
             items: [
               MiuixDropdownItem(text: '刷新列表', onClick: _load),
+              MiuixDropdownItem(text: '补全截止时间', onClick: _fillMissingDeadlines),
               MiuixDropdownItem(text: '退出登录', onClick: widget.onLoggedOut),
             ],
           ),
@@ -1042,6 +1306,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             24 + MediaQuery.paddingOf(context).bottom + 78,
           ),
           children: [
+            if (_antispiderHit) _buildAntispiderBanner(theme),
             if (_failedCourses.isNotEmpty || _examFetchFailed)
               _buildFailedBanner(theme),
             if (items.isNotEmpty) _buildUsageHint(theme),
@@ -1131,6 +1396,51 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                   '点击卡片查看作业或考试详情，长按可多选并导入日历',
                   style: theme.textStyles.footnote2.copyWith(height: 1.4),
                   color: theme.colors.onSurfaceVariantSummary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 命中学习通验证码风控时的提示条，点「去验证」补全缺少的截止时间。
+  Widget _buildAntispiderBanner(MiuixThemeData theme) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: MiuixSurface(
+        cornerRadius: 12,
+        color: theme.colors.errorContainer,
+        contentColor: theme.colors.onErrorContainer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+          child: Row(
+            children: [
+              MiuixIcon(
+                icon: Icons.shield_outlined,
+                size: 16,
+                tint: theme.colors.onErrorContainer,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: MiuixText(
+                  '学习通触发了访问风控，部分作业的截止时间未读取到',
+                  style: theme.textStyles.footnote2.copyWith(height: 1.45),
+                  color: theme.colors.onErrorContainer,
+                ),
+              ),
+              MiuixTextButton(
+                '去验证',
+                onPressed: _fillMissingDeadlines,
+                minWidth: 0,
+                minHeight: 34,
+                insideMargin: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                textStyle: theme.textStyles.footnote1.copyWith(
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ],
